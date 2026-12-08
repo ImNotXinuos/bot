@@ -1,52 +1,62 @@
 # -*- coding: utf-8 -*-
 """
-Telegram-бот для розыгрышей в канале.
+Telegram-бот для розыгрышей в любом канале (мульти-пользовательский сервис).
 
-Возможности:
-  • Быстрый розыгрыш — побеждает первый, кто нажал кнопку. Остальным бот
-    показывает: «Розыгрыш уже завершён».
-  • Обычный розыгрыш (со счётчиком) — участники жмут кнопку, счётчик растёт,
-    в назначенное время бот случайно выбирает N победителей.
-  • Розыгрыш без счётчика участников (скрытый) — участники жмут кнопку,
-    но счётчик на кнопке не показывается (число участников скрыто). В конце
-    бот так же честно выбирает N победителей.
-  • Пост с картинкой (или без), кнопкой «Участвовать».
-  • Автопостинг: опубликовать сразу или в заданные дату и время.
-  • Проверка подписки на канал перед участием (по желанию).
+Любой пользователь может:
+  • Добавить бота администратором в свой канал (с правом публикации).
+  • Зайти в бота, нажать /new, указать ссылку или юзернейм своего канала (@channel).
+  • Бот проверяет права в этом канале и создаёт конкурс именно туда!
+  • Каждый видит в /list только свои розыгрыши.
 
-Управление — только в личке с ботом, только для админов из ADMIN_IDS.
+Возможности розыгрышей:
+  • Быстрый розыгрыш — побеждает первый нажавший.
+  • Обычный розыгрыш (со счётчиком на кнопке).
+  • Скрытый розыгрыш (число участников скрыто на кнопке).
+  • Завершение по достижению нужного количества участников или по таймеру.
+  • Автоматический выбор победителей, редактирование поста и рассылка уведомлений.
+  • Встроенный веб-сервер для бесплатного тарифа Render (Web Service).
 """
+
 import asyncio
+from datetime import datetime
 import html
 import logging
 import os
 import random
 import sqlite3
-from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatMemberStatus, ParseMode
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import (CallbackQuery, InlineKeyboardButton,
-                           InlineKeyboardMarkup, Message)
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 from dotenv import load_dotenv
-from aiohttp import web
 
-# ───────────────────────── настройки ─────────────────────────
 load_dotenv()
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()          # @mychannel или -100...
-ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x}
-TZ = ZoneInfo(os.getenv("TIMEZONE", "Europe/Moscow"))
-CHECK_SUBSCRIPTION = os.getenv("CHECK_SUBSCRIPTION", "yes").lower() in ("1", "yes", "true", "да")
-DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "giveaways.db")
 
-if not BOT_TOKEN or not CHANNEL_ID or not ADMIN_IDS:
-    raise SystemExit("Заполните BOT_TOKEN, CHANNEL_ID и ADMIN_IDS в файле .env")
+# ───────────────────────── конфигурация ─────────────────────────
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+DEFAULT_CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()
+TZ_NAME = os.getenv("TIMEZONE", "Europe/Moscow").strip()
+try:
+    TZ = ZoneInfo(TZ_NAME)
+except Exception:
+    TZ = ZoneInfo("Europe/Moscow")
+
+CHECK_SUBSCRIPTION = os.getenv("CHECK_SUBSCRIPTION", "true").lower() in ("1", "true", "yes")
+DB_PATH = os.getenv("DB_PATH", "giveaways.db").strip()
+
+if not BOT_TOKEN:
+    raise SystemExit("Заполните BOT_TOKEN в переменных окружения на Render!")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("giveaway")
@@ -57,6 +67,7 @@ db.row_factory = sqlite3.Row
 db.executescript("""
 CREATE TABLE IF NOT EXISTS giveaways (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id       TEXT NOT NULL,              -- @channel или -100...
     kind             TEXT NOT NULL,              -- 'quick' | 'normal' | 'hidden'
     text             TEXT NOT NULL,
     photo            TEXT,                       -- file_id картинки
@@ -79,8 +90,16 @@ CREATE TABLE IF NOT EXISTS participants (
 );
 """)
 db.commit()
+
+# Миграция для старых БД: добавляем max_participants и channel_id если их нет
 try:
     db.execute("ALTER TABLE giveaways ADD COLUMN max_participants INTEGER")
+    db.commit()
+except Exception:
+    pass
+
+try:
+    db.execute("ALTER TABLE giveaways ADD COLUMN channel_id TEXT DEFAULT ''")
     db.commit()
 except Exception:
     pass
@@ -120,8 +139,9 @@ def winners_of(gid: int):
                       "ORDER BY joined_at", (gid,)).fetchall()
 
 
-def mention(user_id: int, name: str) -> str:
-    return f'<a href="tg://user?id={user_id}">{html.escape(name or "участник")}</a>'
+def mention(user_id: int, name: str | None) -> str:
+    safe = html.escape(name or "Победитель")
+    return f'<a href="tg://user?id={user_id}">{safe}</a>'
 
 
 # ───────────────────────── оформление поста ─────────────────────────
@@ -140,7 +160,7 @@ def post_caption(ga) -> str:
         body += "\n\n⚡ <b>Быстрый розыгрыш:</b> побеждает первый, кто нажмёт кнопку!"
     else:
         body += f"\n\n🎁 Победителей: <b>{ga['winners_cnt']}</b>"
-        if ga['max_participants']:
+        if ga.get("max_participants"):
             body += f"\n🎯 Лимит участников: <b>{ga['max_participants']}</b>"
         body += f"\n⏰ Итоги: <b>{fmt_ts(ga['end_at'])}</b>"
     return body
@@ -150,10 +170,8 @@ def post_keyboard(ga) -> InlineKeyboardMarkup:
     if ga["status"] == "finished":
         label = "🏁 Розыгрыш завершён"
     elif ga["kind"] == "normal":
-        # обычный розыгрыш — со счётчиком участников
         label = f"{ga['button']} ({count_participants(ga['id'])})"
     else:
-        # быстрый или скрытый — без счётчика на кнопке
         label = ga["button"]
     return InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text=label, callback_data=f"join:{ga['id']}")]])
@@ -161,29 +179,31 @@ def post_keyboard(ga) -> InlineKeyboardMarkup:
 
 async def publish(bot: Bot, gid: int):
     ga = get_ga(gid)
+    target_channel = ga["channel_id"] or DEFAULT_CHANNEL_ID
     db.execute("UPDATE giveaways SET status='active' WHERE id=?", (gid,))
     db.commit()
     ga = get_ga(gid)
     if ga["photo"]:
-        msg = await bot.send_photo(CHANNEL_ID, ga["photo"], caption=post_caption(ga),
+        msg = await bot.send_photo(target_channel, ga["photo"], caption=post_caption(ga),
                                    reply_markup=post_keyboard(ga))
     else:
-        msg = await bot.send_message(CHANNEL_ID, post_caption(ga), reply_markup=post_keyboard(ga))
+        msg = await bot.send_message(target_channel, post_caption(ga), reply_markup=post_keyboard(ga))
     db.execute("UPDATE giveaways SET message_id=? WHERE id=?", (msg.message_id, gid))
     db.commit()
-    log.info("Розыгрыш #%s опубликован", gid)
+    log.info("Розыгрыш #%s опубликован в канале %s", gid, target_channel)
 
 
 async def refresh_post(bot: Bot, gid: int):
     ga = get_ga(gid)
     if not ga or not ga["message_id"]:
         return
+    target_channel = ga["channel_id"] or DEFAULT_CHANNEL_ID
     try:
         if ga["photo"]:
-            await bot.edit_message_caption(chat_id=CHANNEL_ID, message_id=ga["message_id"],
+            await bot.edit_message_caption(chat_id=target_channel, message_id=ga["message_id"],
                                            caption=post_caption(ga), reply_markup=post_keyboard(ga))
         else:
-            await bot.edit_message_text(chat_id=CHANNEL_ID, message_id=ga["message_id"],
+            await bot.edit_message_text(chat_id=target_channel, message_id=ga["message_id"],
                                         text=post_caption(ga), reply_markup=post_keyboard(ga))
     except Exception as e:
         if "not modified" not in str(e):
@@ -207,8 +227,14 @@ async def finish_timed(bot: Bot, gid: int):
                                         "С вами свяжутся организаторы.")
         except Exception:
             pass
-    await notify_admins(bot, f"✅ Розыгрыш #{gid} завершён. Участников: {len(users)}.\n"
-                             + winners_report(gid))
+    # Уведомляем создателя розыгрыша
+    creator = ga["created_by"]
+    if creator:
+        try:
+            await bot.send_message(creator, f"✅ Розыгрыш #{gid} завершён! Участников: {len(users)}.\n"
+                                           + winners_report(gid))
+        except Exception:
+            pass
 
 
 def winners_report(gid: int) -> str:
@@ -217,14 +243,6 @@ def winners_report(gid: int) -> str:
         return "Победителей нет."
     return "Победители:\n" + "\n".join(
         f"• {mention(w['user_id'], w['name'])} (id <code>{w['user_id']}</code>)" for w in ws)
-
-
-async def notify_admins(bot: Bot, text: str):
-    for a in ADMIN_IDS:
-        try:
-            await bot.send_message(a, text)
-        except Exception:
-            pass
 
 
 async def scheduler(bot: Bot):
@@ -248,9 +266,9 @@ router = Router()
 quick_lock = asyncio.Lock()
 
 
-async def is_subscribed(bot: Bot, user_id: int) -> bool:
+async def is_subscribed(bot: Bot, channel_id: str, user_id: int) -> bool:
     try:
-        m = await bot.get_chat_member(CHANNEL_ID, user_id)
+        m = await bot.get_chat_member(channel_id, user_id)
         return m.status in (ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR,
                             ChatMemberStatus.CREATOR, ChatMemberStatus.RESTRICTED)
     except Exception:
@@ -264,7 +282,9 @@ async def on_join(cb: CallbackQuery, bot: Bot):
     ga = get_ga(gid)
     if not ga or ga["status"] != "active":
         return await cb.answer("⛔ Розыгрыш уже завершён — участвовать нельзя.", show_alert=True)
-    if CHECK_SUBSCRIPTION and not await is_subscribed(bot, user.id):
+    
+    target_channel = ga["channel_id"] or DEFAULT_CHANNEL_ID
+    if CHECK_SUBSCRIPTION and not await is_subscribed(bot, target_channel, user.id):
         return await cb.answer("Чтобы участвовать, подпишитесь на канал 🙏", show_alert=True)
 
     if ga["kind"] == "quick":
@@ -279,7 +299,11 @@ async def on_join(cb: CallbackQuery, bot: Bot):
             db.commit()
         await cb.answer("🎉 Поздравляем! Вы нажали первым и ПОБЕДИЛИ!", show_alert=True)
         await refresh_post(bot, gid)
-        await notify_admins(bot, f"⚡ Быстрый розыгрыш #{gid} завершён.\n" + winners_report(gid))
+        if ga["created_by"]:
+            try:
+                await bot.send_message(ga["created_by"], f"⚡ Быстрый розыгрыш #{gid} завершён.\n" + winners_report(gid))
+            except Exception:
+                pass
         return
 
     # обычный или скрытый розыгрыш
@@ -298,12 +322,12 @@ async def on_join(cb: CallbackQuery, bot: Bot):
 
     await cb.answer("✅ Вы участвуете в розыгрыше! Итоги — " + fmt_ts(ga["end_at"]), show_alert=True)
     if ga["kind"] == "normal":
-        # обновляем пост только если на кнопке виден счётчик
         await refresh_post(bot, gid)
 
 
-# ───────────────────────── админка (личка) ─────────────────────────
+# ───────────────────────── создание розыгрыша ─────────────────────────
 class New(StatesGroup):
+    channel = State()
     kind = State()
     photo = State()
     text = State()
@@ -315,48 +339,91 @@ class New(StatesGroup):
     confirm = State()
 
 
-def is_admin(uid: int) -> bool:
-    return uid in ADMIN_IDS
-
-
 def kb(*rows):
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=t, callback_data=d) for t, d in row] for row in rows])
 
 
-HELP = ("👋 <b>Бот розыгрышей</b>\n\n"
+HELP = ("👋 <b>Бот розыгрышей для любых каналов</b>\n\n"
+        "Вы можете проводить розыгрыши в своих каналах!\n\n"
+        "<b>Инструкция:</b>\n"
+        "1. Добавьте этого бота в администраторы вашего канала (с правом отправки сообщений).\n"
+        "2. Нажмите /new для создания розыгрыша.\n"
+        "3. Бот попросит ссылку или @username вашего канала и опубликует пост туда.\n\n"
+        "<b>Команды:</b>\n"
         "/new — создать розыгрыш\n"
-        "/list — активные и запланированные\n"
+        "/list — ваши активные розыгрыши\n"
         "/finish N — подвести итоги розыгрыша №N досрочно\n"
-        "/cancel_ga N — отменить розыгрыш №N\n"
-        "/stop — прервать создание")
+        "/cancel N — отменить розыгрыш №N\n"
+        "/stop — отменить создание")
 
 
 @router.message(CommandStart())
 async def start(m: Message):
-    if is_admin(m.from_user.id):
-        await m.answer(HELP)
-    else:
-        await m.answer("Привет! Здесь я пришлю сообщение, если вы выиграете в розыгрыше 🎁\n"
-                       f"Ваш id: <code>{m.from_user.id}</code>")
+    await m.answer(HELP)
 
 
 @router.message(Command("stop"))
 async def stop(m: Message, state: FSMContext):
     await state.clear()
-    await m.answer("Создание прервано.")
+    await m.answer("Создание розыгрыша отменено.")
 
 
 @router.message(Command("new"))
 async def new(m: Message, state: FSMContext):
-    if not is_admin(m.from_user.id):
-        return
     await state.clear()
+    await state.set_state(New.channel)
+    await m.answer("📢 <b>В какой канал опубликовать розыгрыш?</b>\n\n"
+                   "Пришлите юзернейм канала (например: <code>@mychannel</code>) "
+                   "или перешлите любой пост из вашего канала.\n\n"
+                   "<i>⚠️ Бот должен быть предварительно добавлен в этот канал администратором с правом публикации!</i>")
+
+
+@router.message(New.channel, F.forward_from_chat)
+async def set_channel_forward(m: Message, state: FSMContext, bot: Bot):
+    chat = m.forward_from_chat
+    await check_and_save_channel(m, state, bot, str(chat.id), chat.title or str(chat.id))
+
+
+@router.message(New.channel, F.text)
+async def set_channel_text(m: Message, state: FSMContext, bot: Bot):
+    raw = m.text.strip()
+    if "/" in raw and not raw.startswith("@") and not raw.startswith("-"):
+        raw = "@" + raw.rstrip("/").split("/")[-1]
+    if not raw.startswith("@") and not raw.startswith("-"):
+        raw = "@" + raw
+    await check_and_save_channel(m, state, bot, raw, raw)
+
+
+async def check_and_save_channel(m: Message, state: FSMContext, bot: Bot, channel_ref: str, title: str):
+    # Проверяем, что бот админ в канале и есть ли права у создателя
+    try:
+        chat = await bot.get_chat(channel_ref)
+        bot_member = await bot.get_chat_member(chat.id, (await bot.get_me()).id)
+        if bot_member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
+            return await m.answer(f"❌ Бот не является администратором канала <b>{html.escape(chat.title)}</b>.\n"
+                                  f"Добавьте бота в канал как админа и попробуйте снова.")
+        
+        # Проверяем права самого пользователя в канале
+        try:
+            user_member = await bot.get_chat_member(chat.id, m.from_user.id)
+            if user_member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
+                return await m.answer(f"❌ Вы не являетесь администратором канала <b>{html.escape(chat.title)}</b>!\n"
+                                      f"Проводить конкурсы в канале могут только его администраторы.")
+        except Exception:
+            pass  # Если анонимный админ, пропускаем
+
+        await state.update_data(channel_id=str(chat.id), channel_title=chat.title)
+    except Exception as e:
+        return await m.answer(f"❌ Не удалось получить доступ к каналу: <code>{html.escape(str(e))}</code>\n\n"
+                              f"Убедитесь, что канал существует, имя указано правильно и бот добавлен туда как администратор.")
+
     await state.set_state(New.kind)
-    await m.answer("Какой розыгрыш создаём?", reply_markup=kb(
-        [("⚡ Быстрый (первый нажавший)", "k:quick")],
-        [("🎲 Обычный (счётчик виден всем)", "k:normal")],
-        [("🙈 Скрытый (число участников скрыто)", "k:hidden")]))
+    await m.answer(f"✅ Канал выбран: <b>{html.escape(chat.title)}</b>\n\nКакой розыгрыш создаём?",
+                   reply_markup=kb(
+                       [("⚡ Быстрый (первый нажавший)", "k:quick")],
+                       [("🎲 Обычный (счётчик виден всем)", "k:normal")],
+                       [("🙈 Скрытый (число участников скрыто)", "k:hidden")]))
 
 
 @router.callback_query(New.kind, F.data.startswith("k:"))
@@ -437,7 +504,7 @@ async def no_limit(cb: CallbackQuery, state: FSMContext):
 @router.message(New.max_participants, F.text)
 async def set_max_participants(m: Message, state: FSMContext):
     if not m.text.isdigit() or int(m.text) < 1:
-        return await m.answer("Напишите положительное число или нажмите «Без лимита».")
+        return await m.answer("Напишите положительное число или нажмите «Только по времени».")
     data = await state.get_data()
     val = int(m.text)
     if val < data.get("winners", 1):
@@ -498,7 +565,8 @@ async def show_preview(m: Message, state: FSMContext):
     kind_label = ("быстрый" if d["kind"] == "quick"
                   else "со счётчиком" if d["kind"] == "normal"
                   else "скрытый (без счётчика)")
-    cap += f"\n\n— тип: {kind_label}\n— кнопка: «{html.escape(d['button'])}»"
+    cap += f"\n\n— канал: <b>{html.escape(d.get('channel_title', 'Выбранный канал'))}</b>"
+    cap += f"\n— тип: {kind_label}\n— кнопка: «{html.escape(d['button'])}»"
     if d.get("max_participants"):
         cap += f"\n— лимит участников: {d['max_participants']}"
     cap += f"\n— публикация: {when}"
@@ -521,9 +589,9 @@ async def confirm_ok(cb: CallbackQuery, state: FSMContext, bot: Bot):
     d = await state.get_data()
     await state.clear()
     cur = db.execute(
-        "INSERT INTO giveaways (kind,text,photo,button,winners_cnt,max_participants,post_at,end_at,status,created_by) "
-        "VALUES (?,?,?,?,?,?,?,?, 'scheduled', ?)",
-        (d["kind"], d["text"], d["photo"], d["button"], d["winners"], d.get("max_participants"), d["post_at"], d["end_at"],
+        "INSERT INTO giveaways (channel_id,kind,text,photo,button,winners_cnt,max_participants,post_at,end_at,status,created_by) "
+        "VALUES (?,?,?,?,?,?,?,?,?, 'scheduled', ?)",
+        (d["channel_id"], d["kind"], d["text"], d["photo"], d["button"], d["winners"], d.get("max_participants"), d["post_at"], d["end_at"],
          cb.from_user.id))
     db.commit()
     gid = cur.lastrowid
@@ -543,17 +611,16 @@ async def confirm_ok(cb: CallbackQuery, state: FSMContext, bot: Bot):
 
 @router.message(Command("list"))
 async def list_ga(m: Message):
-    if not is_admin(m.from_user.id):
-        return
-    rows = db.execute("SELECT * FROM giveaways WHERE status IN ('scheduled','active') ORDER BY id").fetchall()
+    uid = m.from_user.id
+    rows = db.execute("SELECT * FROM giveaways WHERE created_by=? AND status IN ('scheduled','active') ORDER BY id",
+                      (uid,)).fetchall()
     if not rows:
-        return await m.answer("Активных розыгрышей нет. Создать: /new")
-    lines = []
+        return await m.answer("У вас нет активных розыгрышей. Создать: /new")
+    lines = ["📋 <b>Ваши активные розыгрыши:</b>\n"]
     for g in rows:
         kind = ("⚡ быстрый" if g["kind"] == "quick"
                 else "🎲 обычный" if g["kind"] == "normal"
                 else "🙈 скрытый")
-        # Администратор в списке всегда видит точное число участников
         cnt = count_participants(g['id'])
         st = (f"публикация {fmt_ts(g['post_at'])}" if g["status"] == "scheduled"
               else f"идёт, участников: {cnt}")
@@ -567,34 +634,34 @@ async def list_ga(m: Message):
 
 @router.message(Command("finish"))
 async def finish_cmd(m: Message, bot: Bot):
-    if not is_admin(m.from_user.id):
-        return
+    uid = m.from_user.id
     try:
         gid = int(m.text.split()[1])
     except (IndexError, ValueError):
         return await m.answer("Пример: /finish 3")
     ga = get_ga(gid)
-    if not ga or ga["status"] != "active" or ga["kind"] not in ("normal", "hidden"):
-        return await m.answer("Такого идущего розыгрыша нет.")
+    if not ga or ga["created_by"] != uid or ga["status"] != "active" or ga["kind"] not in ("normal", "hidden"):
+        return await m.answer("Такого идущего розыгрыша нет или вы не являетесь его создателем.")
     await finish_timed(bot, gid)
+    await m.answer(f"🏁 Итоги розыгрыша #{gid} подведены досрочно.")
 
 
-@router.message(Command("cancel_ga"))
+@router.message(Command("cancel"))
 async def cancel_cmd(m: Message, bot: Bot):
-    if not is_admin(m.from_user.id):
-        return
+    uid = m.from_user.id
     try:
         gid = int(m.text.split()[1])
     except (IndexError, ValueError):
-        return await m.answer("Пример: /cancel_ga 3")
+        return await m.answer("Пример: /cancel 3")
     ga = get_ga(gid)
-    if not ga or ga["status"] not in ("scheduled", "active"):
-        return await m.answer("Такого розыгрыша нет или он уже завершён.")
+    if not ga or ga["created_by"] != uid or ga["status"] not in ("scheduled", "active"):
+        return await m.answer("Такого розыгрыша нет или вы не являетесь его создателем.")
     db.execute("UPDATE giveaways SET status='cancelled' WHERE id=?", (gid,))
     db.commit()
+    target_channel = ga["channel_id"] or DEFAULT_CHANNEL_ID
     if ga["message_id"]:
         try:
-            await bot.delete_message(CHANNEL_ID, ga["message_id"])
+            await bot.delete_message(target_channel, ga["message_id"])
         except Exception:
             pass
     await m.answer(f"Розыгрыш #{gid} отменён.")
