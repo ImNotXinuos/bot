@@ -421,10 +421,10 @@ async def set_winners(m: Message, state: FSMContext):
         return await m.answer("Нужно число от 1 до 100.")
     await state.update_data(winners=int(m.text))
     await state.set_state(New.max_participants)
-    await m.answer("🎯 Ограничить количество участников?\n\n"
-                   "Если наберётся это число — розыгрыш завершится досрочно.\n"
-                   "Напишите число (например, <code>50</code>) или нажмите «Без лимита».",
-                   reply_markup=kb([("Без лимита (только по времени)", "limit:none")]))
+    await m.answer("🎯 <b>Как завершать конкурс?</b>\n\n"
+                   "• <b>По количеству участников:</b> просто отправьте число сообщением (например, <code>20</code> или <code>50</code>). Как только наберётся столько человек — бот мгновенно определит победителей!\n\n"
+                   "• <b>Только по времени:</b> нажмите кнопку ниже (число участников будет неограниченным, а финал наступит строго по таймеру).",
+                   reply_markup=kb([("⏰ Только по времени (любое кол-во участников)", "limit:none")]))
 
 
 @router.callback_query(New.max_participants, F.data == "limit:none")
