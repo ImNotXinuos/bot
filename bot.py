@@ -56,17 +56,18 @@ db = sqlite3.connect(DB_PATH, check_same_thread=False)
 db.row_factory = sqlite3.Row
 db.executescript("""
 CREATE TABLE IF NOT EXISTS giveaways (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    kind        TEXT NOT NULL,              -- 'quick' | 'normal' | 'hidden'
-    text        TEXT NOT NULL,
-    photo       TEXT,                       -- file_id картинки
-    button      TEXT NOT NULL,
-    winners_cnt INTEGER NOT NULL DEFAULT 1,
-    post_at     INTEGER,                    -- unix-время публикации
-    end_at      INTEGER,                    -- unix-время итогов
-    status      TEXT NOT NULL,              -- scheduled | active | finished | cancelled
-    message_id  INTEGER,
-    created_by  INTEGER
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind             TEXT NOT NULL,              -- 'quick' | 'normal' | 'hidden'
+    text             TEXT NOT NULL,
+    photo            TEXT,                       -- file_id картинки
+    button           TEXT NOT NULL,
+    winners_cnt      INTEGER NOT NULL DEFAULT 1,
+    max_participants INTEGER,                    -- лимит участников (если достигнут - финал)
+    post_at          INTEGER,                    -- unix-время публикации
+    end_at           INTEGER,                    -- unix-время итогов
+    status           TEXT NOT NULL,              -- scheduled | active | finished | cancelled
+    message_id       INTEGER,
+    created_by       INTEGER
 );
 CREATE TABLE IF NOT EXISTS participants (
     giveaway_id INTEGER NOT NULL,
@@ -78,6 +79,11 @@ CREATE TABLE IF NOT EXISTS participants (
 );
 """)
 db.commit()
+try:
+    db.execute("ALTER TABLE giveaways ADD COLUMN max_participants INTEGER")
+    db.commit()
+except Exception:
+    pass
 
 
 def now_ts() -> int:
@@ -133,8 +139,10 @@ def post_caption(ga) -> str:
     elif ga["kind"] == "quick":
         body += "\n\n⚡ <b>Быстрый розыгрыш:</b> побеждает первый, кто нажмёт кнопку!"
     else:
-        body += (f"\n\n🎁 Победителей: <b>{ga['winners_cnt']}</b>"
-                 f"\n⏰ Итоги: <b>{fmt_ts(ga['end_at'])}</b>")
+        body += f"\n\n🎁 Победителей: <b>{ga['winners_cnt']}</b>"
+        if ga['max_participants']:
+            body += f"\n🎯 Лимит участников: <b>{ga['max_participants']}</b>"
+        body += f"\n⏰ Итоги: <b>{fmt_ts(ga['end_at'])}</b>"
     return body
 
 
@@ -280,6 +288,14 @@ async def on_join(cb: CallbackQuery, bot: Bot):
     db.commit()
     if cur.rowcount == 0:
         return await cb.answer("✅ Вы уже участвуете. Удачи!", show_alert=True)
+
+    current_cnt = count_participants(gid)
+    # Если задан лимит участников и он достигнут — сразу завершаем розыгрыш!
+    if ga["max_participants"] and current_cnt >= ga["max_participants"]:
+        await cb.answer("✅ Вы успешно зарегистрировались! Лимит участников набран, подводим итоги!", show_alert=True)
+        await finish_timed(bot, gid)
+        return
+
     await cb.answer("✅ Вы участвуете в розыгрыше! Итоги — " + fmt_ts(ga["end_at"]), show_alert=True)
     if ga["kind"] == "normal":
         # обновляем пост только если на кнопке виден счётчик
@@ -293,6 +309,7 @@ class New(StatesGroup):
     text = State()
     button = State()
     winners = State()
+    max_participants = State()
     end_at = State()
     post_at = State()
     confirm = State()
@@ -392,7 +409,7 @@ async def set_button(m: Message, state: FSMContext):
 async def set_button_value(m: Message, state: FSMContext, value: str):
     await state.update_data(button=value)
     if (await state.get_data())["kind"] == "quick":
-        await state.update_data(winners=1, end_at=None)
+        await state.update_data(winners=1, max_participants=1, end_at=None)
         return await ask_post_at(m, state)
     await state.set_state(New.winners)
     await m.answer("🏆 Сколько победителей? Напишите число.")
@@ -403,8 +420,37 @@ async def set_winners(m: Message, state: FSMContext):
     if not m.text.isdigit() or not 1 <= int(m.text) <= 100:
         return await m.answer("Нужно число от 1 до 100.")
     await state.update_data(winners=int(m.text))
+    await state.set_state(New.max_participants)
+    await m.answer("🎯 Ограничить количество участников?\n\n"
+                   "Если наберётся это число — розыгрыш завершится досрочно.\n"
+                   "Напишите число (например, <code>50</code>) или нажмите «Без лимита».",
+                   reply_markup=kb([("Без лимита (только по времени)", "limit:none")]))
+
+
+@router.callback_query(New.max_participants, F.data == "limit:none")
+async def no_limit(cb: CallbackQuery, state: FSMContext):
+    await state.update_data(max_participants=None)
+    await cb.answer()
+    await ask_end_at(cb.message, state)
+
+
+@router.message(New.max_participants, F.text)
+async def set_max_participants(m: Message, state: FSMContext):
+    if not m.text.isdigit() or int(m.text) < 1:
+        return await m.answer("Напишите положительное число или нажмите «Без лимита».")
+    data = await state.get_data()
+    val = int(m.text)
+    if val < data.get("winners", 1):
+        return await m.answer(f"Лимит участников не может быть меньше числа победителей ({data.get('winners', 1)}).")
+    await state.update_data(max_participants=val)
+    await ask_end_at(m, state)
+
+
+async def ask_end_at(m: Message, state: FSMContext):
     await state.set_state(New.end_at)
-    await m.answer("⏰ Когда подвести итоги? Формат: <code>25.12.2026 18:00</code>")
+    await m.answer("⏰ До какого времени идёт розыгрыш (максимальный срок)?\n"
+                   "Если участников наберётся раньше — бот завершит его сразу.\n"
+                   "Формат: <code>25.12.2026 18:00</code>")
 
 
 @router.message(New.end_at, F.text)
@@ -445,13 +491,17 @@ async def show_preview(m: Message, state: FSMContext):
     d = await state.get_data()
     await state.set_state(New.confirm)
     fake = {"id": 0, "kind": d["kind"], "text": d["text"], "winners_cnt": d["winners"],
+            "max_participants": d.get("max_participants"),
             "end_at": d["end_at"], "status": "active", "button": d["button"]}
     cap = "👀 <b>Так будет выглядеть пост:</b>\n\n" + post_caption(fake)
     when = "сразу" if d["post_at"] <= now_ts() + 5 else fmt_ts(d["post_at"])
     kind_label = ("быстрый" if d["kind"] == "quick"
                   else "со счётчиком" if d["kind"] == "normal"
                   else "скрытый (без счётчика)")
-    cap += f"\n\n— тип: {kind_label}\n— кнопка: «{html.escape(d['button'])}»\n— публикация: {when}"
+    cap += f"\n\n— тип: {kind_label}\n— кнопка: «{html.escape(d['button'])}»"
+    if d.get("max_participants"):
+        cap += f"\n— лимит участников: {d['max_participants']}"
+    cap += f"\n— публикация: {when}"
     markup = kb([("✅ Опубликовать / запланировать", "ok")], [("❌ Отмена", "no")])
     if d["photo"]:
         await m.answer_photo(d["photo"], caption=cap[:1024], reply_markup=markup)
@@ -471,9 +521,9 @@ async def confirm_ok(cb: CallbackQuery, state: FSMContext, bot: Bot):
     d = await state.get_data()
     await state.clear()
     cur = db.execute(
-        "INSERT INTO giveaways (kind,text,photo,button,winners_cnt,post_at,end_at,status,created_by) "
-        "VALUES (?,?,?,?,?,?,?, 'scheduled', ?)",
-        (d["kind"], d["text"], d["photo"], d["button"], d["winners"], d["post_at"], d["end_at"],
+        "INSERT INTO giveaways (kind,text,photo,button,winners_cnt,max_participants,post_at,end_at,status,created_by) "
+        "VALUES (?,?,?,?,?,?,?,?, 'scheduled', ?)",
+        (d["kind"], d["text"], d["photo"], d["button"], d["winners"], d.get("max_participants"), d["post_at"], d["end_at"],
          cb.from_user.id))
     db.commit()
     gid = cur.lastrowid
@@ -507,6 +557,8 @@ async def list_ga(m: Message):
         cnt = count_participants(g['id'])
         st = (f"публикация {fmt_ts(g['post_at'])}" if g["status"] == "scheduled"
               else f"идёт, участников: {cnt}")
+        if g["max_participants"]:
+            st += f"/{g['max_participants']}"
         if g["kind"] in ("normal", "hidden"):
             st += f", итоги {fmt_ts(g['end_at'])}"
         lines.append(f"#{g['id']} {kind} — {st}")
