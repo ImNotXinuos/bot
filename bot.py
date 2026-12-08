@@ -166,10 +166,10 @@ def post_caption(ga) -> str:
     return body
 
 
-def post_keyboard(ga) -> InlineKeyboardMarkup:
+def post_keyboard(ga) -> InlineKeyboardMarkup | None:
     if ga["status"] == "finished":
-        label = "🏁 Розыгрыш завершён"
-    elif ga["kind"] == "normal":
+        return None
+    if ga["kind"] == "normal":
         label = f"{ga['button']} ({count_participants(ga['id'])})"
     else:
         label = ga["button"]
@@ -344,8 +344,7 @@ def kb(*rows):
         [InlineKeyboardButton(text=t, callback_data=d) for t, d in row] for row in rows])
 
 
-HELP = ("👋 <b>Бот розыгрышей для любых каналов</b>\n\n"
-        "Вы можете проводить розыгрыши в своих каналах!\n\n"
+HELP =
         "<b>Инструкция:</b>\n"
         "1. Добавьте этого бота в администраторы вашего канала (с правом отправки сообщений).\n"
         "2. Нажмите /new для создания розыгрыша.\n"
@@ -353,8 +352,8 @@ HELP = ("👋 <b>Бот розыгрышей для любых каналов</b
         "<b>Команды:</b>\n"
         "/new — создать розыгрыш\n"
         "/list — ваши активные розыгрыши\n"
-        "/finish  — подвести итоги розыгрыша досрочно\n"
-        "/cancel  — отменить розыгрыш\n"
+        "/finish — подвести итоги розыгрыша досрочно\n"
+        "/cancel — отменить розыгрыш \n"
         "/stop — отменить создание")
 
 
