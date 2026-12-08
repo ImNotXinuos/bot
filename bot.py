@@ -1,0 +1,562 @@
+# -*- coding: utf-8 -*-
+"""
+Telegram-бот для розыгрышей в канале.
+
+Возможности:
+  • Быстрый розыгрыш — побеждает первый, кто нажал кнопку. Остальным бот
+    показывает: «Розыгрыш уже завершён».
+  • Обычный розыгрыш (со счётчиком) — участники жмут кнопку, счётчик растёт,
+    в назначенное время бот случайно выбирает N победителей.
+  • Розыгрыш без счётчика участников (скрытый) — участники жмут кнопку,
+    но счётчик на кнопке не показывается (число участников скрыто). В конце
+    бот так же честно выбирает N победителей.
+  • Пост с картинкой (или без), кнопкой «Участвовать».
+  • Автопостинг: опубликовать сразу или в заданные дату и время.
+  • Проверка подписки на канал перед участием (по желанию).
+
+Управление — только в личке с ботом, только для админов из ADMIN_IDS.
+"""
+import asyncio
+import html
+import logging
+import os
+import random
+import sqlite3
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ChatMemberStatus, ParseMode
+from aiogram.filters import Command, CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import (CallbackQuery, InlineKeyboardButton,
+                           InlineKeyboardMarkup, Message)
+from dotenv import load_dotenv
+
+# ───────────────────────── настройки ─────────────────────────
+load_dotenv()
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()          # @mychannel или -100...
+ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x}
+TZ = ZoneInfo(os.getenv("TIMEZONE", "Europe/Moscow"))
+CHECK_SUBSCRIPTION = os.getenv("CHECK_SUBSCRIPTION", "yes").lower() in ("1", "yes", "true", "да")
+DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "giveaways.db")
+
+if not BOT_TOKEN or not CHANNEL_ID or not ADMIN_IDS:
+    raise SystemExit("Заполните BOT_TOKEN, CHANNEL_ID и ADMIN_IDS в файле .env")
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("giveaway")
+
+# ───────────────────────── база данных ─────────────────────────
+db = sqlite3.connect(DB_PATH, check_same_thread=False)
+db.row_factory = sqlite3.Row
+db.executescript("""
+CREATE TABLE IF NOT EXISTS giveaways (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind        TEXT NOT NULL,              -- 'quick' | 'normal' | 'hidden'
+    text        TEXT NOT NULL,
+    photo       TEXT,                       -- file_id картинки
+    button      TEXT NOT NULL,
+    winners_cnt INTEGER NOT NULL DEFAULT 1,
+    post_at     INTEGER,                    -- unix-время публикации
+    end_at      INTEGER,                    -- unix-время итогов
+    status      TEXT NOT NULL,              -- scheduled | active | finished | cancelled
+    message_id  INTEGER,
+    created_by  INTEGER
+);
+CREATE TABLE IF NOT EXISTS participants (
+    giveaway_id INTEGER NOT NULL,
+    user_id     INTEGER NOT NULL,
+    name        TEXT,
+    joined_at   INTEGER,
+    is_winner   INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (giveaway_id, user_id)
+);
+""")
+db.commit()
+
+
+def now_ts() -> int:
+    return int(datetime.now(TZ).timestamp())
+
+
+def fmt_ts(ts: int) -> str:
+    return datetime.fromtimestamp(ts, TZ).strftime("%d.%m.%Y %H:%M")
+
+
+def parse_dt(s: str) -> int | None:
+    s = s.strip()
+    for f in ("%d.%m.%Y %H:%M", "%d.%m.%y %H:%M", "%d.%m %H:%M"):
+        try:
+            dt = datetime.strptime(s, f)
+            if f == "%d.%m %H:%M":
+                dt = dt.replace(year=datetime.now(TZ).year)
+            return int(dt.replace(tzinfo=TZ).timestamp())
+        except ValueError:
+            continue
+    return None
+
+
+def get_ga(gid: int):
+    return db.execute("SELECT * FROM giveaways WHERE id=?", (gid,)).fetchone()
+
+
+def count_participants(gid: int) -> int:
+    return db.execute("SELECT COUNT(*) FROM participants WHERE giveaway_id=?", (gid,)).fetchone()[0]
+
+
+def winners_of(gid: int):
+    return db.execute("SELECT * FROM participants WHERE giveaway_id=? AND is_winner=1 "
+                      "ORDER BY joined_at", (gid,)).fetchall()
+
+
+def mention(user_id: int, name: str) -> str:
+    return f'<a href="tg://user?id={user_id}">{html.escape(name or "участник")}</a>'
+
+
+# ───────────────────────── оформление поста ─────────────────────────
+def post_caption(ga) -> str:
+    body = ga["text"]
+    if ga["status"] == "finished":
+        ws = winners_of(ga["id"])
+        if ws:
+            title = "🏆 Победитель" if len(ws) == 1 else "🏆 Победители"
+            body += f"\n\n<b>{title}:</b>\n" + "\n".join(
+                f"{i}. {mention(w['user_id'], w['name'])}" for i, w in enumerate(ws, 1))
+        else:
+            body += "\n\n😔 Розыгрыш завершён — участников не было."
+        body += "\n\n<i>Розыгрыш завершён.</i>"
+    elif ga["kind"] == "quick":
+        body += "\n\n⚡ <b>Быстрый розыгрыш:</b> побеждает первый, кто нажмёт кнопку!"
+    else:
+        body += (f"\n\n🎁 Победителей: <b>{ga['winners_cnt']}</b>"
+                 f"\n⏰ Итоги: <b>{fmt_ts(ga['end_at'])}</b>")
+    return body
+
+
+def post_keyboard(ga) -> InlineKeyboardMarkup:
+    if ga["status"] == "finished":
+        label = "🏁 Розыгрыш завершён"
+    elif ga["kind"] == "normal":
+        # обычный розыгрыш — со счётчиком участников
+        label = f"{ga['button']} ({count_participants(ga['id'])})"
+    else:
+        # быстрый или скрытый — без счётчика на кнопке
+        label = ga["button"]
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text=label, callback_data=f"join:{ga['id']}")]])
+
+
+async def publish(bot: Bot, gid: int):
+    ga = get_ga(gid)
+    db.execute("UPDATE giveaways SET status='active' WHERE id=?", (gid,))
+    db.commit()
+    ga = get_ga(gid)
+    if ga["photo"]:
+        msg = await bot.send_photo(CHANNEL_ID, ga["photo"], caption=post_caption(ga),
+                                   reply_markup=post_keyboard(ga))
+    else:
+        msg = await bot.send_message(CHANNEL_ID, post_caption(ga), reply_markup=post_keyboard(ga))
+    db.execute("UPDATE giveaways SET message_id=? WHERE id=?", (msg.message_id, gid))
+    db.commit()
+    log.info("Розыгрыш #%s опубликован", gid)
+
+
+async def refresh_post(bot: Bot, gid: int):
+    ga = get_ga(gid)
+    if not ga or not ga["message_id"]:
+        return
+    try:
+        if ga["photo"]:
+            await bot.edit_message_caption(chat_id=CHANNEL_ID, message_id=ga["message_id"],
+                                           caption=post_caption(ga), reply_markup=post_keyboard(ga))
+        else:
+            await bot.edit_message_text(chat_id=CHANNEL_ID, message_id=ga["message_id"],
+                                        text=post_caption(ga), reply_markup=post_keyboard(ga))
+    except Exception as e:
+        if "not modified" not in str(e):
+            log.warning("Не удалось обновить пост #%s: %s", gid, e)
+
+
+async def finish_timed(bot: Bot, gid: int):
+    ga = get_ga(gid)
+    if ga["status"] != "active":
+        return
+    users = db.execute("SELECT user_id FROM participants WHERE giveaway_id=?", (gid,)).fetchall()
+    chosen = random.sample([u["user_id"] for u in users], min(ga["winners_cnt"], len(users)))
+    for uid in chosen:
+        db.execute("UPDATE participants SET is_winner=1 WHERE giveaway_id=? AND user_id=?", (gid, uid))
+    db.execute("UPDATE giveaways SET status='finished' WHERE id=?", (gid,))
+    db.commit()
+    await refresh_post(bot, gid)
+    for uid in chosen:
+        try:
+            await bot.send_message(uid, "🎉 Поздравляем! Вы победили в розыгрыше. "
+                                        "С вами свяжутся организаторы.")
+        except Exception:
+            pass
+    await notify_admins(bot, f"✅ Розыгрыш #{gid} завершён. Участников: {len(users)}.\n"
+                             + winners_report(gid))
+
+
+def winners_report(gid: int) -> str:
+    ws = winners_of(gid)
+    if not ws:
+        return "Победителей нет."
+    return "Победители:\n" + "\n".join(
+        f"• {mention(w['user_id'], w['name'])} (id <code>{w['user_id']}</code>)" for w in ws)
+
+
+async def notify_admins(bot: Bot, text: str):
+    for a in ADMIN_IDS:
+        try:
+            await bot.send_message(a, text)
+        except Exception:
+            pass
+
+
+async def scheduler(bot: Bot):
+    """Раз в 15 секунд: публикует запланированные посты и подводит итоги."""
+    while True:
+        try:
+            t = now_ts()
+            for ga in db.execute("SELECT id FROM giveaways WHERE status='scheduled' AND post_at<=?",
+                                 (t,)).fetchall():
+                await publish(bot, ga["id"])
+            for ga in db.execute("SELECT id FROM giveaways WHERE status='active' AND kind IN ('normal','hidden') "
+                                 "AND end_at<=?", (t,)).fetchall():
+                await finish_timed(bot, ga["id"])
+        except Exception as e:
+            log.exception("Ошибка планировщика: %s", e)
+        await asyncio.sleep(15)
+
+
+# ───────────────────────── участие (кнопка в канале) ─────────────────────────
+router = Router()
+quick_lock = asyncio.Lock()
+
+
+async def is_subscribed(bot: Bot, user_id: int) -> bool:
+    try:
+        m = await bot.get_chat_member(CHANNEL_ID, user_id)
+        return m.status in (ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR,
+                            ChatMemberStatus.CREATOR, ChatMemberStatus.RESTRICTED)
+    except Exception:
+        return True
+
+
+@router.callback_query(F.data.startswith("join:"))
+async def on_join(cb: CallbackQuery, bot: Bot):
+    gid = int(cb.data.split(":")[1])
+    user = cb.from_user
+    ga = get_ga(gid)
+    if not ga or ga["status"] != "active":
+        return await cb.answer("⛔ Розыгрыш уже завершён — участвовать нельзя.", show_alert=True)
+    if CHECK_SUBSCRIPTION and not await is_subscribed(bot, user.id):
+        return await cb.answer("Чтобы участвовать, подпишитесь на канал 🙏", show_alert=True)
+
+    if ga["kind"] == "quick":
+        async with quick_lock:
+            ga = get_ga(gid)
+            if ga["status"] != "active":
+                return await cb.answer("⛔ Вы не можете участвовать — розыгрыш уже завершён, "
+                                       "победитель определён.", show_alert=True)
+            db.execute("INSERT OR IGNORE INTO participants VALUES (?,?,?,?,1)",
+                       (gid, user.id, user.full_name, now_ts()))
+            db.execute("UPDATE giveaways SET status='finished' WHERE id=?", (gid,))
+            db.commit()
+        await cb.answer("🎉 Поздравляем! Вы нажали первым и ПОБЕДИЛИ!", show_alert=True)
+        await refresh_post(bot, gid)
+        await notify_admins(bot, f"⚡ Быстрый розыгрыш #{gid} завершён.\n" + winners_report(gid))
+        return
+
+    # обычный или скрытый розыгрыш
+    cur = db.execute("INSERT OR IGNORE INTO participants VALUES (?,?,?,?,0)",
+                     (gid, user.id, user.full_name, now_ts()))
+    db.commit()
+    if cur.rowcount == 0:
+        return await cb.answer("✅ Вы уже участвуете. Удачи!", show_alert=True)
+    await cb.answer("✅ Вы участвуете в розыгрыше! Итоги — " + fmt_ts(ga["end_at"]), show_alert=True)
+    if ga["kind"] == "normal":
+        # обновляем пост только если на кнопке виден счётчик
+        await refresh_post(bot, gid)
+
+
+# ───────────────────────── админка (личка) ─────────────────────────
+class New(StatesGroup):
+    kind = State()
+    photo = State()
+    text = State()
+    button = State()
+    winners = State()
+    end_at = State()
+    post_at = State()
+    confirm = State()
+
+
+def is_admin(uid: int) -> bool:
+    return uid in ADMIN_IDS
+
+
+def kb(*rows):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=t, callback_data=d) for t, d in row] for row in rows])
+
+
+HELP = ("👋 <b>Бот розыгрышей</b>\n\n"
+        "/new — создать розыгрыш\n"
+        "/list — активные и запланированные\n"
+        "/finish N — подвести итоги розыгрыша №N досрочно\n"
+        "/cancel_ga N — отменить розыгрыш №N\n"
+        "/stop — прервать создание")
+
+
+@router.message(CommandStart())
+async def start(m: Message):
+    if is_admin(m.from_user.id):
+        await m.answer(HELP)
+    else:
+        await m.answer("Привет! Здесь я пришлю сообщение, если вы выиграете в розыгрыше 🎁\n"
+                       f"Ваш id: <code>{m.from_user.id}</code>")
+
+
+@router.message(Command("stop"))
+async def stop(m: Message, state: FSMContext):
+    await state.clear()
+    await m.answer("Создание прервано.")
+
+
+@router.message(Command("new"))
+async def new(m: Message, state: FSMContext):
+    if not is_admin(m.from_user.id):
+        return
+    await state.clear()
+    await state.set_state(New.kind)
+    await m.answer("Какой розыгрыш создаём?", reply_markup=kb(
+        [("⚡ Быстрый (первый нажавший)", "k:quick")],
+        [("🎲 Обычный (счётчик виден всем)", "k:normal")],
+        [("🙈 Скрытый (число участников скрыто)", "k:hidden")]))
+
+
+@router.callback_query(New.kind, F.data.startswith("k:"))
+async def set_kind(cb: CallbackQuery, state: FSMContext):
+    await state.update_data(kind=cb.data[2:])
+    await state.set_state(New.photo)
+    await cb.message.edit_text("🖼 Пришлите картинку для поста (как фото) или нажмите «Без картинки».",
+                               reply_markup=kb([("Без картинки", "nophoto")]))
+    await cb.answer()
+
+
+@router.message(New.photo, F.photo)
+async def set_photo(m: Message, state: FSMContext):
+    await state.update_data(photo=m.photo[-1].file_id)
+    await ask_text(m, state)
+
+
+@router.callback_query(New.photo, F.data == "nophoto")
+async def no_photo(cb: CallbackQuery, state: FSMContext):
+    await state.update_data(photo=None)
+    await cb.answer()
+    await ask_text(cb.message, state)
+
+
+async def ask_text(m: Message, state: FSMContext):
+    await state.set_state(New.text)
+    await m.answer("✍️ Напишите текст поста: что разыгрываем, условия.\n"
+                   "Можно использовать жирный/курсив и эмодзи.")
+
+
+@router.message(New.text, F.text)
+async def set_text(m: Message, state: FSMContext):
+    await state.update_data(text=m.html_text)
+    await state.set_state(New.button)
+    await m.answer("🔘 Текст на кнопке? Например: «🎁 Участвовать».",
+                   reply_markup=kb([("🎁 Участвовать", "btn:default")]))
+
+
+@router.callback_query(New.button, F.data == "btn:default")
+async def btn_default(cb: CallbackQuery, state: FSMContext):
+    await cb.answer()
+    await set_button_value(cb.message, state, "🎁 Участвовать")
+
+
+@router.message(New.button, F.text)
+async def set_button(m: Message, state: FSMContext):
+    await set_button_value(m, state, m.text[:40])
+
+
+async def set_button_value(m: Message, state: FSMContext, value: str):
+    await state.update_data(button=value)
+    if (await state.get_data())["kind"] == "quick":
+        await state.update_data(winners=1, end_at=None)
+        return await ask_post_at(m, state)
+    await state.set_state(New.winners)
+    await m.answer("🏆 Сколько победителей? Напишите число.")
+
+
+@router.message(New.winners, F.text)
+async def set_winners(m: Message, state: FSMContext):
+    if not m.text.isdigit() or not 1 <= int(m.text) <= 100:
+        return await m.answer("Нужно число от 1 до 100.")
+    await state.update_data(winners=int(m.text))
+    await state.set_state(New.end_at)
+    await m.answer("⏰ Когда подвести итоги? Формат: <code>25.12.2026 18:00</code>")
+
+
+@router.message(New.end_at, F.text)
+async def set_end(m: Message, state: FSMContext):
+    ts = parse_dt(m.text)
+    if not ts or ts <= now_ts():
+        return await m.answer("Не понял дату или она в прошлом. Пример: <code>25.12.2026 18:00</code>")
+    await state.update_data(end_at=ts)
+    await ask_post_at(m, state)
+
+
+async def ask_post_at(m: Message, state: FSMContext):
+    await state.set_state(New.post_at)
+    await m.answer("📅 Когда опубликовать в канале? Нажмите «Сейчас» или напишите дату и время, "
+                   "например <code>20.12.2026 12:00</code>", reply_markup=kb([("🚀 Сейчас", "post:now")]))
+
+
+@router.callback_query(New.post_at, F.data == "post:now")
+async def post_now(cb: CallbackQuery, state: FSMContext):
+    await cb.answer()
+    await state.update_data(post_at=now_ts())
+    await show_preview(cb.message, state)
+
+
+@router.message(New.post_at, F.text)
+async def set_post_at(m: Message, state: FSMContext):
+    ts = parse_dt(m.text)
+    if not ts or ts <= now_ts():
+        return await m.answer("Не понял дату или она в прошлом. Пример: <code>20.12.2026 12:00</code>")
+    d = await state.get_data()
+    if d.get("end_at") and ts >= d["end_at"]:
+        return await m.answer("Публикация должна быть раньше подведения итогов.")
+    await state.update_data(post_at=ts)
+    await show_preview(m, state)
+
+
+async def show_preview(m: Message, state: FSMContext):
+    d = await state.get_data()
+    await state.set_state(New.confirm)
+    fake = {"id": 0, "kind": d["kind"], "text": d["text"], "winners_cnt": d["winners"],
+            "end_at": d["end_at"], "status": "active", "button": d["button"]}
+    cap = "👀 <b>Так будет выглядеть пост:</b>\n\n" + post_caption(fake)
+    when = "сразу" if d["post_at"] <= now_ts() + 5 else fmt_ts(d["post_at"])
+    kind_label = ("быстрый" if d["kind"] == "quick"
+                  else "со счётчиком" if d["kind"] == "normal"
+                  else "скрытый (без счётчика)")
+    cap += f"\n\n— тип: {kind_label}\n— кнопка: «{html.escape(d['button'])}»\n— публикация: {when}"
+    markup = kb([("✅ Опубликовать / запланировать", "ok")], [("❌ Отмена", "no")])
+    if d["photo"]:
+        await m.answer_photo(d["photo"], caption=cap[:1024], reply_markup=markup)
+    else:
+        await m.answer(cap, reply_markup=markup)
+
+
+@router.callback_query(New.confirm, F.data == "no")
+async def confirm_no(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await cb.answer("Отменено")
+    await cb.message.answer("Розыгрыш не создан.")
+
+
+@router.callback_query(New.confirm, F.data == "ok")
+async def confirm_ok(cb: CallbackQuery, state: FSMContext, bot: Bot):
+    d = await state.get_data()
+    await state.clear()
+    cur = db.execute(
+        "INSERT INTO giveaways (kind,text,photo,button,winners_cnt,post_at,end_at,status,created_by) "
+        "VALUES (?,?,?,?,?,?,?, 'scheduled', ?)",
+        (d["kind"], d["text"], d["photo"], d["button"], d["winners"], d["post_at"], d["end_at"],
+         cb.from_user.id))
+    db.commit()
+    gid = cur.lastrowid
+    await cb.answer()
+    if d["post_at"] <= now_ts() + 5:
+        try:
+            await publish(bot, gid)
+            await cb.message.answer(f"🚀 Розыгрыш #{gid} опубликован в канале!")
+        except Exception as e:
+            db.execute("UPDATE giveaways SET status='cancelled' WHERE id=?", (gid,))
+            db.commit()
+            await cb.message.answer(f"❗ Не получилось опубликовать: {html.escape(str(e))}\n"
+                                    "Проверьте, что бот — администратор канала с правом публикации.")
+    else:
+        await cb.message.answer(f"📅 Розыгрыш #{gid} запланирован на {fmt_ts(d['post_at'])}.")
+
+
+@router.message(Command("list"))
+async def list_ga(m: Message):
+    if not is_admin(m.from_user.id):
+        return
+    rows = db.execute("SELECT * FROM giveaways WHERE status IN ('scheduled','active') ORDER BY id").fetchall()
+    if not rows:
+        return await m.answer("Активных розыгрышей нет. Создать: /new")
+    lines = []
+    for g in rows:
+        kind = ("⚡ быстрый" if g["kind"] == "quick"
+                else "🎲 обычный" if g["kind"] == "normal"
+                else "🙈 скрытый")
+        # Администратор в списке всегда видит точное число участников
+        cnt = count_participants(g['id'])
+        st = (f"публикация {fmt_ts(g['post_at'])}" if g["status"] == "scheduled"
+              else f"идёт, участников: {cnt}")
+        if g["kind"] in ("normal", "hidden"):
+            st += f", итоги {fmt_ts(g['end_at'])}"
+        lines.append(f"#{g['id']} {kind} — {st}")
+    await m.answer("\n".join(lines))
+
+
+@router.message(Command("finish"))
+async def finish_cmd(m: Message, bot: Bot):
+    if not is_admin(m.from_user.id):
+        return
+    try:
+        gid = int(m.text.split()[1])
+    except (IndexError, ValueError):
+        return await m.answer("Пример: /finish 3")
+    ga = get_ga(gid)
+    if not ga or ga["status"] != "active" or ga["kind"] not in ("normal", "hidden"):
+        return await m.answer("Такого идущего розыгрыша нет.")
+    await finish_timed(bot, gid)
+
+
+@router.message(Command("cancel_ga"))
+async def cancel_cmd(m: Message, bot: Bot):
+    if not is_admin(m.from_user.id):
+        return
+    try:
+        gid = int(m.text.split()[1])
+    except (IndexError, ValueError):
+        return await m.answer("Пример: /cancel_ga 3")
+    ga = get_ga(gid)
+    if not ga or ga["status"] not in ("scheduled", "active"):
+        return await m.answer("Такого розыгрыша нет или он уже завершён.")
+    db.execute("UPDATE giveaways SET status='cancelled' WHERE id=?", (gid,))
+    db.commit()
+    if ga["message_id"]:
+        try:
+            await bot.delete_message(CHANNEL_ID, ga["message_id"])
+        except Exception:
+            pass
+    await m.answer(f"Розыгрыш #{gid} отменён.")
+
+
+# ───────────────────────── запуск ─────────────────────────
+async def main():
+    bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    dp = Dispatcher()
+    dp.include_router(router)
+    asyncio.create_task(scheduler(bot))
+    me = await bot.get_me()
+    log.info("Бот @%s запущен. Остановить — Ctrl+C", me.username)
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
