@@ -160,7 +160,7 @@ def post_caption(ga) -> str:
         body += "\n\n⚡ <b>Быстрый розыгрыш:</b> побеждает первый, кто нажмёт кнопку!"
     else:
         body += f"\n\n🎁 Победителей: <b>{ga['winners_cnt']}</b>"
-        if ga.get("max_participants"):
+        if ga["max_participants"]:
             body += f"\n🎯 Лимит участников: <b>{ga['max_participants']}</b>"
         body += f"\n⏰ Итоги: <b>{fmt_ts(ga['end_at'])}</b>"
     return body
