@@ -54,7 +54,6 @@ except Exception:
 
 CHECK_SUBSCRIPTION = os.getenv("CHECK_SUBSCRIPTION", "true").lower() in ("1", "true", "yes")
 DB_PATH = os.getenv("DB_PATH", "giveaways.db").strip()
-BOT_USERNAME = ""  # сохраняется при запуске бота
 
 if not BOT_TOKEN:
     raise SystemExit("Заполните BOT_TOKEN в переменных окружения на Render!")
@@ -167,6 +166,20 @@ def post_caption(ga) -> str:
     return body
 
 
+
+def get_post_link(ga) -> str | None:
+    if not ga or not ga["message_id"]:
+        return None
+    ch = str(ga["channel_id"] or DEFAULT_CHANNEL_ID)
+    msg_id = ga["message_id"]
+    if ch.startswith("@"):
+        return f"https://t.me/{ch[1:]}/{msg_id}"
+    elif ch.startswith("-100"):
+        return f"https://t.me/c/{ch[4:]}/{msg_id}"
+    elif ch.isdigit():
+        return f"https://t.me/c/{ch}/{msg_id}"
+    return None
+
 def post_keyboard(ga) -> InlineKeyboardMarkup | None:
     if ga["status"] == "finished":
         return None
@@ -174,11 +187,12 @@ def post_keyboard(ga) -> InlineKeyboardMarkup | None:
         label = f"{ga['button']} ({count_participants(ga['id'])})"
     else:
         label = ga["button"]
-    if BOT_USERNAME:
-        btn = InlineKeyboardButton(text=label, url=f"https://t.me/{BOT_USERNAME}?start=join_{ga['id']}")
-    else:
-        btn = InlineKeyboardButton(text=label, callback_data=f"join:{ga['id']}")
-    return InlineKeyboardMarkup(inline_keyboard=[[btn]])
+
+    rows = [[InlineKeyboardButton(text=label, callback_data=f"join:{ga['id']}")]]
+    post_url = get_post_link(ga)
+    if post_url:
+        rows.append([InlineKeyboardButton(text="🔗 Открыть в канале", url=post_url)])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 async def publish(bot: Bot, gid: int):
@@ -194,6 +208,7 @@ async def publish(bot: Bot, gid: int):
         msg = await bot.send_message(target_channel, post_caption(ga), reply_markup=post_keyboard(ga))
     db.execute("UPDATE giveaways SET message_id=? WHERE id=?", (msg.message_id, gid))
     db.commit()
+    await refresh_post(bot, gid)
     log.info("Розыгрыш #%s опубликован в канале %s", gid, target_channel)
 
 
@@ -279,26 +294,29 @@ async def is_subscribed(bot: Bot, channel_id: str, user_id: int) -> bool:
         return True
 
 
-async def process_join_user(bot: Bot, gid: int, user, send_message_func):
-    """Единая логика регистрации участника (для клика по кнопке и для перехода по ссылке)"""
+@router.callback_query(F.data.startswith("join:"))
+async def on_join(cb: CallbackQuery, bot: Bot):
+    gid = int(cb.data.split(":")[1])
+    user = cb.from_user
     ga = get_ga(gid)
     if not ga or ga["status"] != "active":
-        return await send_message_func("⛔ Розыгрыш уже завершён — участвовать нельзя.")
+        return await cb.answer("⛔ Розыгрыш уже завершён — участвовать нельзя.", show_alert=True)
     
     target_channel = ga["channel_id"] or DEFAULT_CHANNEL_ID
     if CHECK_SUBSCRIPTION and not await is_subscribed(bot, target_channel, user.id):
-        return await send_message_func("❌ Чтобы участвовать, подпишитесь на канал розыгрыша 🙏")
+        return await cb.answer("⚠️ Вы не подписаны на канал!\n\nСначала подпишитесь на этот канал, а затем снова нажмите кнопку участия.", show_alert=True)
 
     if ga["kind"] == "quick":
         async with quick_lock:
             ga = get_ga(gid)
             if ga["status"] != "active":
-                return await send_message_func("⛔ Вы не можете участвовать — розыгрыш уже завершён, победитель определён.")
+                return await cb.answer("⛔ Вы не можете участвовать — розыгрыш уже завершён, "
+                                       "победитель определён.", show_alert=True)
             db.execute("INSERT OR IGNORE INTO participants VALUES (?,?,?,?,1)",
                        (gid, user.id, user.full_name, now_ts()))
             db.execute("UPDATE giveaways SET status='finished' WHERE id=?", (gid,))
             db.commit()
-        await send_message_func("🎉 Поздравляем! Вы нажали первым и ПОБЕДИЛИ!")
+        await cb.answer("🎉 Поздравляем! Вы нажали первым и ПОБЕДИЛИ!", show_alert=True)
         await refresh_post(bot, gid)
         if ga["created_by"]:
             try:
@@ -312,25 +330,18 @@ async def process_join_user(bot: Bot, gid: int, user, send_message_func):
                      (gid, user.id, user.full_name, now_ts()))
     db.commit()
     if cur.rowcount == 0:
-        return await send_message_func("✅ Вы уже участвуете в этом розыгрыше. Удачи!")
+        return await cb.answer("✅ Вы уже участвуете. Удачи!", show_alert=True)
 
     current_cnt = count_participants(gid)
+    # Если задан лимит участников и он достигнут — сразу завершаем розыгрыш!
     if ga["max_participants"] and current_cnt >= ga["max_participants"]:
-        await send_message_func("✅ Вы успешно зарегистрировались! Лимит участников набран, подводим итоги!")
+        await cb.answer("✅ Вы успешно зарегистрировались! Лимит участников набран, подводим итоги!", show_alert=True)
         await finish_timed(bot, gid)
         return
 
-    await send_message_func("✅ Вы участвуете в розыгрыше! Итоги — " + fmt_ts(ga["end_at"]))
+    await cb.answer("✅ Вы участвуете в розыгрыше! Итоги — " + fmt_ts(ga["end_at"]), show_alert=True)
     if ga["kind"] == "normal":
         await refresh_post(bot, gid)
-
-
-@router.callback_query(F.data.startswith("join:"))
-async def on_join(cb: CallbackQuery, bot: Bot):
-    gid = int(cb.data.split(":")[1])
-    async def reply(text: str):
-        await cb.answer(text, show_alert=True)
-    await process_join_user(bot, gid, cb.from_user, reply)
 
 
 # ───────────────────────── создание розыгрыша ─────────────────────────
@@ -368,17 +379,7 @@ HELP = """
 
 
 @router.message(CommandStart())
-async def start(m: Message, bot: Bot):
-    text = m.text or ""
-    parts = text.split(maxsplit=1)
-    if len(parts) > 1 and parts[1].startswith("join_"):
-        try:
-            gid = int(parts[1].replace("join_", ""))
-            async def reply(ans_text: str):
-                await m.answer(ans_text)
-            return await process_join_user(bot, gid, m.from_user, reply)
-        except Exception as e:
-            log.warning("Ошибка обработки участия по ссылке: %s", e)
+async def start(m: Message):
     await m.answer(HELP)
 
 
@@ -707,9 +708,7 @@ async def main():
     dp.include_router(router)
     asyncio.create_task(scheduler(bot))
     asyncio.create_task(start_web_server())
-    global BOT_USERNAME
     me = await bot.get_me()
-    BOT_USERNAME = me.username
     log.info("Бот @%s запущен. Остановить — Ctrl+C", me.username)
     await dp.start_polling(bot)
 
