@@ -34,6 +34,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (CallbackQuery, InlineKeyboardButton,
                            InlineKeyboardMarkup, Message)
 from dotenv import load_dotenv
+from aiohttp import web
 
 # ───────────────────────── настройки ─────────────────────────
 load_dotenv()
@@ -547,12 +548,27 @@ async def cancel_cmd(m: Message, bot: Bot):
     await m.answer(f"Розыгрыш #{gid} отменён.")
 
 
+# ───────────────────────── веб-сервер для Render (Web Service) ─────────────────────────
+async def handle_ping(request):
+    return web.Response(text="Bot is running!")
+
+async def start_web_server():
+    port = int(os.getenv("PORT", 8080))
+    app = web.Application()
+    app.router.add_get("/", handle_ping)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    log.info("Web-сервер запущен на порту %s", port)
+
 # ───────────────────────── запуск ─────────────────────────
 async def main():
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
     dp.include_router(router)
     asyncio.create_task(scheduler(bot))
+    asyncio.create_task(start_web_server())
     me = await bot.get_me()
     log.info("Бот @%s запущен. Остановить — Ctrl+C", me.username)
     await dp.start_polling(bot)
