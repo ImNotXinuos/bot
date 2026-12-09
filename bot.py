@@ -172,6 +172,17 @@ def mention(user_id: int, name: str | None) -> str:
     return f'<a href="tg://user?id={user_id}">{safe}</a>'
 
 
+def winners_report(gid: int) -> str:
+    ws = winners_of(gid)
+    if not ws:
+        return "Участников не было."
+    title = "🏆 Победитель" if len(ws) == 1 else "🏆 Победители"
+    lines = [f"<b>{title}:</b>"]
+    for i, w in enumerate(ws, 1):
+        lines.append(f"{i}. {mention(w['user_id'], w['name'])}")
+    return "\n".join(lines)
+
+
 # ───────────────────────── оформление поста ─────────────────────────
 def post_caption(ga) -> str:
     body = ga["text"]
@@ -414,6 +425,11 @@ async def finish_timed(bot: Bot, gid: int):
         db.execute("UPDATE giveaways SET status='results_pending' WHERE id=?", (gid,))
         db.commit()
 
+    try:
+        await refresh_post(bot, gid)
+    except Exception:
+        pass
+
     for uid in chosen:
         try:
             await bot.send_message(uid, "🎉 Поздравляем! Вы победили в розыгрыше. "
@@ -465,15 +481,22 @@ async def is_subscribed(bot: Bot, channel_id: str, user_id: int) -> bool:
 async def process_join_user(bot: Bot, gid: int, user, send_func):
     """Регистрация участника с удобной кнопкой возврата в канал"""
     ga = get_ga(gid)
-    if not ga or ga["status"] != "active":
-        return await send_func("⛔ Розыгрыш уже завершён — участвовать нельзя.", None)
-
-    channel_link = get_channel_or_post_link(ga)
+    channel_link = get_channel_or_post_link(ga) if ga else None
     back_kb = None
     if channel_link:
         back_kb = InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text="📢 Вернуться в канал", url=channel_link)
         ]])
+
+    if not ga or ga["status"] != "active":
+        if ga and ga["status"] == "finished":
+            ws = winners_of(gid)
+            if ws:
+                title = "🏆 Победитель" if len(ws) == 1 else "🏆 Победители"
+                winners_list = ", ".join(mention(w["user_id"], w["name"]) for w in ws)
+                return await send_func(f"⛔ <b>Розыгрыш #{gid} уже завершён!</b>\n\n{title}: {winners_list}", back_kb)
+            return await send_func(f"⛔ <b>Розыгрыш #{gid} уже завершён.</b>", back_kb)
+        return await send_func("⛔ Розыгрыш уже завершён — участвовать нельзя.", back_kb)
 
     target_channel = ga["channel_id"] or DEFAULT_CHANNEL_ID
     if CHECK_SUBSCRIPTION and not await is_subscribed(bot, target_channel, user.id):
@@ -502,6 +525,10 @@ async def process_join_user(bot: Bot, gid: int, user, send_func):
         if not await publish_results_post(bot, gid):
             db.execute("UPDATE giveaways SET status='results_pending' WHERE id=?", (gid,))
             db.commit()
+        try:
+            await refresh_post(bot, gid)
+        except Exception:
+            pass
         if ga["created_by"]:
             try:
                 await bot.send_message(ga["created_by"], f"⚡ Быстрый розыгрыш #{gid} завершён.\n" + winners_report(gid))
@@ -570,7 +597,7 @@ HELP = """
 
 
 @router.message(CommandStart())
-async def start(m: Message, bot: Bot):
+async def start(m: Message, bot: Bot, state: FSMContext):
     text = m.text or ""
     parts = text.split(maxsplit=1)
     if len(parts) > 1 and parts[1].startswith("join_"):
@@ -581,6 +608,7 @@ async def start(m: Message, bot: Bot):
             return await process_join_user(bot, gid, m.from_user, reply)
         except Exception as e:
             log.warning("Ошибка обработки участия по ссылке: %s", e)
+    await state.clear()
     await m.answer(HELP)
 
 
@@ -604,6 +632,75 @@ async def new(m: Message, state: FSMContext):
                    "Пришлите юзернейм канала (например: <code>@mychannel</code>) "
                    "или перешлите любой пост из вашего канала.\n\n"
                    "<i>⚠️ Бот должен быть предварительно добавлен в этот канал администратором с правом публикации!</i>")
+
+
+@router.message(Command("list"))
+async def list_ga(m: Message, state: FSMContext):
+    await state.clear()
+    uid = m.from_user.id
+    rows = db.execute("SELECT * FROM giveaways WHERE created_by=? AND status IN ('scheduled','active') ORDER BY id",
+                      (uid,)).fetchall()
+    if not rows:
+        return await m.answer("У вас нет активных розыгрышей. Создать: /new")
+    lines = ["📋 <b>Ваши активные розыгрыши:</b>\n"]
+    for g in rows:
+        kind = "⚡ быстрый" if g["kind"] == "quick" else "🎲 обычный"
+        cnt = count_participants(g['id'])
+        st = (f"публикация {fmt_ts(g['post_at'])}" if g["status"] == "scheduled"
+              else f"идёт, участников: {cnt}")
+        if g["max_participants"]:
+            st += f"/{g['max_participants']}"
+        if g["kind"] == "normal":
+            st += f", итоги {fmt_ts(g['end_at'])}"
+        lines.append(f"#{g['id']} {kind} — {st}")
+    await m.answer("\n".join(lines))
+
+
+@router.message(Command("finish"))
+async def finish_cmd(m: Message, bot: Bot, state: FSMContext):
+    await state.clear()
+    uid = m.from_user.id
+    try:
+        gid = int(m.text.split()[1])
+    except (IndexError, ValueError):
+        return await m.answer("Пример: /finish 3")
+    ga = get_ga(gid)
+    if not ga:
+        return await m.answer("Розыгрыш с таким номером не найден.")
+    if ga["created_by"] and ga["created_by"] != uid and (OWNER_ID is None or uid != OWNER_ID):
+        return await m.answer("Вы не являетесь создателем этого розыгрыша.")
+    if ga["status"] == "finished":
+        return await m.answer(f"Розыгрыш #{gid} уже завершён.")
+    if ga["status"] != "active":
+        return await m.answer(f"Розыгрыш #{gid} не активен (статус: {ga['status']}).")
+    await finish_timed(bot, gid)
+    await m.answer(f"🏁 Итоги розыгрыша #{gid} подведены досрочно.")
+
+
+@router.message(Command("cancel"))
+async def cancel_cmd(m: Message, bot: Bot, state: FSMContext):
+    await state.clear()
+    uid = m.from_user.id
+    try:
+        gid = int(m.text.split()[1])
+    except (IndexError, ValueError):
+        return await m.answer("Пример: /cancel 3")
+    ga = get_ga(gid)
+    if not ga:
+        return await m.answer("Розыгрыш с таким номером не найден.")
+    if ga["created_by"] and ga["created_by"] != uid and (OWNER_ID is None or uid != OWNER_ID):
+        return await m.answer("Вы не являетесь создателем этого розыгрыша.")
+    if ga["status"] not in ("scheduled", "active"):
+        return await m.answer(f"Нельзя отменить розыгрыш со статусом «{ga['status']}».")
+    db.execute("UPDATE giveaways SET status='cancelled' WHERE id=?", (gid,))
+    db.commit()
+    target_channel = ga["channel_id"] or DEFAULT_CHANNEL_ID
+    if ga["message_id"]:
+        try:
+            await bot.delete_message(target_channel, ga["message_id"])
+        except Exception:
+            pass
+    await m.answer(f"Розыгрыш #{gid} отменён.")
 
 
 @router.message(New.channel, F.forward_from_chat)
@@ -859,60 +956,7 @@ async def confirm_ok(cb: CallbackQuery, state: FSMContext, bot: Bot):
         await cb.message.answer(f"📅 Розыгрыш #{gid} запланирован на {fmt_ts(d['post_at'])}.")
 
 
-@router.message(Command("list"))
-async def list_ga(m: Message):
-    uid = m.from_user.id
-    rows = db.execute("SELECT * FROM giveaways WHERE created_by=? AND status IN ('scheduled','active') ORDER BY id",
-                      (uid,)).fetchall()
-    if not rows:
-        return await m.answer("У вас нет активных розыгрышей. Создать: /new")
-    lines = ["📋 <b>Ваши активные розыгрыши:</b>\n"]
-    for g in rows:
-        kind = "⚡ быстрый" if g["kind"] == "quick" else "🎲 обычный"
-        cnt = count_participants(g['id'])
-        st = (f"публикация {fmt_ts(g['post_at'])}" if g["status"] == "scheduled"
-              else f"идёт, участников: {cnt}")
-        if g["max_participants"]:
-            st += f"/{g['max_participants']}"
-        if g["kind"] == "normal":
-            st += f", итоги {fmt_ts(g['end_at'])}"
-        lines.append(f"#{g['id']} {kind} — {st}")
-    await m.answer("\n".join(lines))
 
-
-@router.message(Command("finish"))
-async def finish_cmd(m: Message, bot: Bot):
-    uid = m.from_user.id
-    try:
-        gid = int(m.text.split()[1])
-    except (IndexError, ValueError):
-        return await m.answer("Пример: /finish 3")
-    ga = get_ga(gid)
-    if not ga or ga["created_by"] != uid or ga["status"] != "active" or ga["kind"] != "normal":
-        return await m.answer("Такого идущего розыгрыша нет или вы не являетесь его создателем.")
-    await finish_timed(bot, gid)
-    await m.answer(f"🏁 Итоги розыгрыша #{gid} подведены досрочно.")
-
-
-@router.message(Command("cancel"))
-async def cancel_cmd(m: Message, bot: Bot):
-    uid = m.from_user.id
-    try:
-        gid = int(m.text.split()[1])
-    except (IndexError, ValueError):
-        return await m.answer("Пример: /cancel 3")
-    ga = get_ga(gid)
-    if not ga or ga["created_by"] != uid or ga["status"] not in ("scheduled", "active"):
-        return await m.answer("Такого розыгрыша нет или вы не являетесь его создателем.")
-    db.execute("UPDATE giveaways SET status='cancelled' WHERE id=?", (gid,))
-    db.commit()
-    target_channel = ga["channel_id"] or DEFAULT_CHANNEL_ID
-    if ga["message_id"]:
-        try:
-            await bot.delete_message(target_channel, ga["message_id"])
-        except Exception:
-            pass
-    await m.answer(f"Розыгрыш #{gid} отменён.")
 
 
 # ───────────────────────── веб-сервер для Render (Web Service) ─────────────────────────
