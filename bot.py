@@ -211,12 +211,7 @@ def get_channel_or_post_link(ga) -> str | None:
     return None
 
 def post_keyboard(ga) -> InlineKeyboardMarkup | None:
-    if ga["kind"] == "normal":
-        label = f"{ga['button']} ({count_participants(ga['id'])})"
-    else:
-        label = ga["button"]
-
-    # Ровно одна кнопка! Так как это URL-кнопка, она НИКОГДА не исчезает при пересылке поста
+    label = ga["button"]
     if BOT_USERNAME:
         btn = InlineKeyboardButton(text=label, url=f"https://t.me/{BOT_USERNAME}?start=join_{ga['id']}")
     else:
@@ -241,20 +236,8 @@ async def publish(bot: Bot, gid: int):
 
 
 async def refresh_post(bot: Bot, gid: int):
-    ga = get_ga(gid)
-    if not ga or not ga["message_id"]:
-        return
-    target_channel = ga["channel_id"] or DEFAULT_CHANNEL_ID
-    try:
-        if ga["photo"]:
-            await bot.edit_message_caption(chat_id=target_channel, message_id=ga["message_id"],
-                                           caption=post_caption(ga), reply_markup=post_keyboard(ga))
-        else:
-            await bot.edit_message_text(chat_id=target_channel, message_id=ga["message_id"],
-                                        text=post_caption(ga), reply_markup=post_keyboard(ga))
-    except Exception as e:
-        if "not modified" not in str(e):
-            log.warning("Не удалось обновить пост #%s: %s", gid, e)
+    # Исходный пост с розыгрышем никогда не редактируется
+    pass
 
 
 
@@ -530,8 +513,6 @@ async def process_join_user(bot: Bot, gid: int, user, send_func):
         return
 
     await send_func(f"✅ <b>Вы участвуете в розыгрыше!</b>\n\n⏰ Итоги: <b>{fmt_ts(ga['end_at'])}</b>", back_kb)
-    if ga["kind"] == "normal":
-        await refresh_post(bot, gid)
 
 
 @router.callback_query(F.data.startswith("join:"))
