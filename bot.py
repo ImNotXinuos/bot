@@ -11,7 +11,6 @@ Telegram-бот для розыгрышей в любом канале (муль
 Возможности розыгрышей:
   • Быстрый розыгрыш — побеждает первый нажавший.
   • Обычный розыгрыш (со счётчиком на кнопке).
-  • Скрытый розыгрыш (число участников скрыто на кнопке).
   • Завершение по достижению нужного количества участников или по таймеру.
   • Автоматический выбор победителей, редактирование поста и рассылка уведомлений.
   • Встроенный веб-сервер для бесплатного тарифа Render (Web Service).
@@ -82,7 +81,7 @@ db.executescript("""
 CREATE TABLE IF NOT EXISTS giveaways (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
     channel_id       TEXT NOT NULL,              -- @channel или -100...
-    kind             TEXT NOT NULL,              -- 'quick' | 'normal' | 'hidden'
+    kind             TEXT NOT NULL,              -- 'quick' | 'normal'
     text             TEXT NOT NULL,
     photo            TEXT,                       -- file_id картинки
     button           TEXT NOT NULL,
@@ -228,15 +227,15 @@ def post_keyboard(ga) -> InlineKeyboardMarkup | None:
 async def publish(bot: Bot, gid: int):
     ga = get_ga(gid)
     target_channel = ga["channel_id"] or DEFAULT_CHANNEL_ID
-    db.execute("UPDATE giveaways SET status='active' WHERE id=?", (gid,))
-    db.commit()
-    ga = get_ga(gid)
+    # Не помечаем активным, пока Telegram не подтвердил публикацию.
+    preview = dict(ga)
+    preview["status"] = "active"
     if ga["photo"]:
-        msg = await bot.send_photo(target_channel, ga["photo"], caption=post_caption(ga),
+        msg = await bot.send_photo(target_channel, ga["photo"], caption=post_caption(preview),
                                    reply_markup=post_keyboard(ga))
     else:
-        msg = await bot.send_message(target_channel, post_caption(ga), reply_markup=post_keyboard(ga))
-    db.execute("UPDATE giveaways SET message_id=? WHERE id=?", (msg.message_id, gid))
+        msg = await bot.send_message(target_channel, post_caption(preview), reply_markup=post_keyboard(ga))
+    db.execute("UPDATE giveaways SET status='active', message_id=? WHERE id=?", (msg.message_id, gid))
     db.commit()
     log.info("Розыгрыш #%s опубликован в канале %s", gid, target_channel)
 
@@ -274,20 +273,8 @@ async def get_results_photo_input(photo_val: str):
         return photo_val
     if _CACHED_PHOTO_BYTES is not None and _CACHED_PHOTO_URL == photo_val:
         return BufferedInputFile(_CACHED_PHOTO_BYTES, filename="results.png")
-    try:
-        import aiohttp
-        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-        async with aiohttp.ClientSession(headers=headers) as session:
-            async with session.get(photo_val, timeout=aiohttp.ClientTimeout(total=20)) as resp:
-                if resp.status == 200:
-                    _CACHED_PHOTO_BYTES = await resp.read()
-                    _CACHED_PHOTO_URL = photo_val
-                    log.info("Картинка итогов успешно скачана в память (%d байт)", len(_CACHED_PHOTO_BYTES))
-                    return BufferedInputFile(_CACHED_PHOTO_BYTES, filename="results.png")
-                else:
-                    log.error("Не удалось скачать картинку по ссылке %s: HTTP %s", photo_val, resp.status)
-    except Exception as e:
-        log.error("Исключение при скачивании картинки итогов %s: %s", photo_val, e)
+    # Пусть Telegram скачает публичный URL напрямую; не задерживаем обработчики
+    # собственным HTTP-запросом. При ошибке бот попробует запасную картинку.
     return photo_val
 
 
@@ -328,14 +315,14 @@ async def publish_results_post(bot: Bot, gid: int):
     photo_source = RESULTS_PHOTO or DEFAULT_RESULTS_PHOTO
     log.info("Завершение розыгрыша #%s, прикрепляем картинку: %s", gid, photo_source)
 
-    # Если картинка ещё не была кэширована, попробуем скачать
-    if _CACHED_PHOTO_BYTES is None and photo_source:
-        await preload_results_photo(photo_source)
-
     reply_to = ga["message_id"] if ga["message_id"] else None
-    caption_text = results_text if len(results_text) <= 1024 else results_text[:1020] + "..."
+    # Telegram считает лимит подписи после обработки HTML, а не по длине исходного текста.
+    # Короткая подпись надёжно пропускает фото даже при большом числе победителей.
+    caption_text = (results_text if len(results_text) <= 900
+                    else "🎉 <b>Итоги розыгрыша!</b>\n\nПобедители перечислены ниже отдельным сообщением.")
 
     sent = False
+    photo_sent = False
     if photo_source:
         photo_input = await get_results_photo_input(photo_source)
         try:
@@ -346,7 +333,7 @@ async def publish_results_post(bot: Bot, gid: int):
                 reply_markup=results_kb,
                 reply_to_message_id=reply_to
             )
-            sent = True
+            sent = photo_sent = True
         except Exception as e:
             log.warning("Не удалось отправить фото с reply_to в %s: %s", target_channel, e)
             try:
@@ -357,11 +344,21 @@ async def publish_results_post(bot: Bot, gid: int):
                     caption=caption_text,
                     reply_markup=results_kb
                 )
-                sent = True
+                sent = photo_sent = True
             except Exception as e2:
                 log.warning("Не удалось отправить фото без reply_to в %s: %s. Пробуем текстом.", target_channel, e2)
 
     if not sent:
+        backup = "https://i.ibb.co/BVjvkZ6m/GPT-Image-2-6-26-12-09-e917641a.png"
+        if photo_source != backup:
+            try:
+                await bot.send_photo(chat_id=target_channel, photo=backup,
+                                     caption=caption_text, reply_markup=results_kb)
+                sent = photo_sent = True
+            except Exception as e:
+                log.warning("Резервное фото итогов недоступно: %s", e)
+    if not sent:
+        log.error("Фото итогов для розыгрыша #%s недоступно; публикуем текст", gid)
         try:
             await bot.send_message(
                 chat_id=target_channel,
@@ -382,10 +379,17 @@ async def publish_results_post(bot: Bot, gid: int):
             except Exception as e2:
                 log.error("КРИТИЧЕСКАЯ ОШИБКА: не удалось отправить итоги в канал %s: %s", target_channel, e2)
 
+    if photo_sent and caption_text != results_text:
+        try:
+            await bot.send_message(chat_id=target_channel, text=results_text, reply_markup=results_kb)
+        except Exception as e:
+            log.error("Не удалось отправить полный список победителей #%s: %s", gid, e)
+    return sent
+
 
 async def finish_timed(bot: Bot, gid: int):
     ga = get_ga(gid)
-    if ga["status"] != "active":
+    if not ga or ga["status"] != "active":
         return
     users = db.execute("SELECT user_id FROM participants WHERE giveaway_id=?", (gid,)).fetchall()
     chosen = random.sample([u["user_id"] for u in users], min(ga["winners_cnt"], len(users)))
@@ -393,8 +397,10 @@ async def finish_timed(bot: Bot, gid: int):
         db.execute("UPDATE participants SET is_winner=1 WHERE giveaway_id=? AND user_id=?", (gid, uid))
     db.execute("UPDATE giveaways SET status='finished' WHERE id=?", (gid,))
     db.commit()
-    # Не редактируем исходный пост конкурса, сразу публикуем отдельный пост с итогами
-    await publish_results_post(bot, gid)
+    # Если Telegram недоступен, повторим отправку позже, не теряя выбранных победителей.
+    if not await publish_results_post(bot, gid):
+        db.execute("UPDATE giveaways SET status='results_pending' WHERE id=?", (gid,))
+        db.commit()
 
     for uid in chosen:
         try:
@@ -405,19 +411,29 @@ async def finish_timed(bot: Bot, gid: int):
 
 
 async def scheduler(bot: Bot):
-    """Раз в 15 секунд: публикует запланированные посты и подводит итоги."""
+    """Публикует запланированные посты и подводит итоги, не блокируя весь цикл одним сбоем."""
     while True:
-        try:
-            t = now_ts()
-            for ga in db.execute("SELECT id FROM giveaways WHERE status='scheduled' AND post_at<=?",
-                                 (t,)).fetchall():
+        t = now_ts()
+        for ga in db.execute("SELECT id FROM giveaways WHERE status='scheduled' AND post_at<=?",
+                             (t,)).fetchall():
+            try:
                 await publish(bot, ga["id"])
-            for ga in db.execute("SELECT id FROM giveaways WHERE status='active' AND kind != 'quick' "
-                                 "AND end_at<=?", (t,)).fetchall():
+            except Exception:
+                log.exception("Не удалось опубликовать розыгрыш #%s", ga["id"])
+        for ga in db.execute("SELECT id FROM giveaways WHERE status='active' AND kind != 'quick' "
+                             "AND end_at<=?", (t,)).fetchall():
+            try:
                 await finish_timed(bot, ga["id"])
-        except Exception as e:
-            log.exception("Ошибка планировщика: %s", e)
-        await asyncio.sleep(15)
+            except Exception:
+                log.exception("Не удалось завершить розыгрыш #%s", ga["id"])
+        for ga in db.execute("SELECT id FROM giveaways WHERE status='results_pending'").fetchall():
+            try:
+                if await publish_results_post(bot, ga["id"]):
+                    db.execute("UPDATE giveaways SET status='finished' WHERE id=?", (ga["id"],))
+                    db.commit()
+            except Exception:
+                log.exception("Не удалось повторить отправку итогов #%s", ga["id"])
+        await asyncio.sleep(5)
 
 
 # ───────────────────────── участие (кнопка в канале) ─────────────────────────
@@ -471,8 +487,9 @@ async def process_join_user(bot: Bot, gid: int, user, send_func):
             db.execute("UPDATE giveaways SET status='finished' WHERE id=?", (gid,))
             db.commit()
         await send_func("🎉 <b>Поздравляем! Вы нажали первым и ПОБЕДИЛИ!</b>", back_kb)
-        # Не редактируем исходный пост конкурса, сразу публикуем отдельный пост с итогами
-        await publish_results_post(bot, gid)
+        if not await publish_results_post(bot, gid):
+            db.execute("UPDATE giveaways SET status='results_pending' WHERE id=?", (gid,))
+            db.commit()
         if ga["created_by"]:
             try:
                 await bot.send_message(ga["created_by"], f"⚡ Быстрый розыгрыш #{gid} завершён.\n" + winners_report(gid))
@@ -502,7 +519,7 @@ async def process_join_user(bot: Bot, gid: int, user, send_func):
 async def on_join(cb: CallbackQuery, bot: Bot):
     gid = int(cb.data.split(":")[1])
     async def reply(msg: str, kb_markup):
-        await cb.answer(msg.replace("<b>", "").replace("</b>", ""), show_alert=True)
+        await cb.answer(msg.replace("<b>", "").replace("</b>", "")[:200], show_alert=True)
     await process_join_user(bot, gid, cb.from_user, reply)
 
 
@@ -701,7 +718,7 @@ async def no_limit(cb: CallbackQuery, state: FSMContext):
 @router.message(New.max_participants, F.text)
 async def set_max_participants(m: Message, state: FSMContext):
     text = m.text.strip()
-    # Если пользователь ввёл дату/время завершения сразу вместо лимита участников:
+    # Дату окончания можно вводить сразу, без выбора лимита.
     direct_ts = parse_dt(text)
     if direct_ts is not None:
         if direct_ts <= now_ts():
@@ -734,7 +751,7 @@ async def ask_end_at(m: Message, state: FSMContext):
 @router.message(New.end_at, F.text)
 async def set_end(m: Message, state: FSMContext):
     ts = parse_dt(m.text)
-    if not ts:
+    if ts is None:
         return await m.answer("Не понял дату. Пример: <code>25.12.2026 18:00</code> или <code>21:00</code>")
     if ts <= now_ts():
         curr_str = datetime.now(TZ).strftime("%d.%m.%Y %H:%M")
@@ -762,7 +779,7 @@ async def post_now(cb: CallbackQuery, state: FSMContext):
 @router.message(New.post_at, F.text)
 async def set_post_at(m: Message, state: FSMContext):
     ts = parse_dt(m.text)
-    if not ts:
+    if ts is None:
         return await m.answer("Не понял дату. Пример: <code>20.12.2026 12:00</code> или <code>15:00</code>")
     if ts <= now_ts():
         curr_str = datetime.now(TZ).strftime("%d.%m.%Y %H:%M")
@@ -928,8 +945,6 @@ async def main():
     asyncio.create_task(keep_alive())
 
     photo_source = RESULTS_PHOTO or DEFAULT_RESULTS_PHOTO
-    if photo_source:
-        asyncio.create_task(preload_results_photo(photo_source))
 
     global BOT_USERNAME
     me = await bot.get_me()
