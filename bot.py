@@ -186,16 +186,7 @@ def winners_report(gid: int) -> str:
 # ───────────────────────── оформление поста ─────────────────────────
 def post_caption(ga) -> str:
     body = ga["text"]
-    if ga["status"] == "finished":
-        ws = winners_of(ga["id"])
-        if ws:
-            title = "🏆 Победитель" if len(ws) == 1 else "🏆 Победители"
-            body += f"\n\n<b>{title}:</b>\n" + "\n".join(
-                f"{i}. {mention(w['user_id'], w['name'])}" for i, w in enumerate(ws, 1))
-        else:
-            body += "\n\n😔 Розыгрыш завершён — участников не было."
-        body += "\n\n<i>Розыгрыш завершён.</i>"
-    elif ga["kind"] == "quick":
+    if ga["kind"] == "quick":
         body += "\n\n⚡ <b>Быстрый розыгрыш:</b> побеждает первый, кто нажмёт кнопку!"
     else:
         body += f"\n\n🎁 Победителей: <b>{ga['winners_cnt']}</b>"
@@ -220,8 +211,6 @@ def get_channel_or_post_link(ga) -> str | None:
     return None
 
 def post_keyboard(ga) -> InlineKeyboardMarkup | None:
-    if ga["status"] == "finished":
-        return None
     if ga["kind"] == "normal":
         label = f"{ga['button']} ({count_participants(ga['id'])})"
     else:
@@ -425,11 +414,6 @@ async def finish_timed(bot: Bot, gid: int):
         db.execute("UPDATE giveaways SET status='results_pending' WHERE id=?", (gid,))
         db.commit()
 
-    try:
-        await refresh_post(bot, gid)
-    except Exception:
-        pass
-
     for uid in chosen:
         try:
             await bot.send_message(uid, "🎉 Поздравляем! Вы победили в розыгрыше. "
@@ -525,10 +509,6 @@ async def process_join_user(bot: Bot, gid: int, user, send_func):
         if not await publish_results_post(bot, gid):
             db.execute("UPDATE giveaways SET status='results_pending' WHERE id=?", (gid,))
             db.commit()
-        try:
-            await refresh_post(bot, gid)
-        except Exception:
-            pass
         if ga["created_by"]:
             try:
                 await bot.send_message(ga["created_by"], f"⚡ Быстрый розыгрыш #{gid} завершён.\n" + winners_report(gid))
