@@ -235,20 +235,16 @@ async def refresh_post(bot: Bot, gid: int):
             log.warning("Не удалось обновить пост #%s: %s", gid, e)
 
 
-async def finish_timed(bot: Bot, gid: int):
+async def publish_results_post(bot: Bot, gid: int):
     ga = get_ga(gid)
-    if ga["status"] != "active":
+    if not ga:
         return
-    users = db.execute("SELECT user_id FROM participants WHERE giveaway_id=?", (gid,)).fetchall()
-    chosen = random.sample([u["user_id"] for u in users], min(ga["winners_cnt"], len(users)))
-    for uid in chosen:
-        db.execute("UPDATE participants SET is_winner=1 WHERE giveaway_id=? AND user_id=?", (gid, uid))
-    db.execute("UPDATE giveaways SET status='finished' WHERE id=?", (gid,))
-    db.commit()
-    await refresh_post(bot, gid)
-
-    # Публикация итогов отдельным постом в канале
     target_channel = ga["channel_id"] or DEFAULT_CHANNEL_ID
+    if not target_channel:
+        log.warning("Не указан канал для розыгрыша #%s", gid)
+        return
+
+    users = db.execute("SELECT user_id FROM participants WHERE giveaway_id=?", (gid,)).fetchall()
     ws = winners_of(gid)
     if ws:
         title = "🏆 Победитель" if len(ws) == 1 else "🏆 Победители"
@@ -265,7 +261,6 @@ async def finish_timed(bot: Bot, gid: int):
             f"Конкурс завершён, но участников не было 😔"
         )
 
-    # Кнопка перехода к исходному посту с конкурсом (если доступна ссылка)
     post_link = get_channel_or_post_link(ga)
     results_kb = None
     if post_link:
@@ -273,18 +268,17 @@ async def finish_timed(bot: Bot, gid: int):
             InlineKeyboardButton(text="📌 Перейти к конкурсу", url=post_link)
         ]])
 
-    # Картинка для итогов:
-    # Если в Render задан OWNER_ID, картинка RESULTS_PHOTO прикрепится ТОЛЬКО к вашим конкурсам.
-    # Если конкурс создал другой пользователь, пост выйдет без этой картинки (или без картинки, если у него её нет).
     creator_id = ga["created_by"]
     if RESULTS_PHOTO and (OWNER_ID is None or creator_id == OWNER_ID):
         results_photo = RESULTS_PHOTO
     else:
         results_photo = None
 
-    try:
-        reply_to = ga["message_id"] if ga["message_id"] else None
-        if results_photo:
+    reply_to = ga["message_id"] if ga["message_id"] else None
+
+    sent = False
+    if results_photo:
+        try:
             await bot.send_photo(
                 chat_id=target_channel,
                 photo=results_photo,
@@ -292,32 +286,54 @@ async def finish_timed(bot: Bot, gid: int):
                 reply_markup=results_kb,
                 reply_to_message_id=reply_to
             )
-        else:
-            await bot.send_message(
-                chat_id=target_channel,
-                text=results_text,
-                reply_markup=results_kb,
-                reply_to_message_id=reply_to
-            )
-    except Exception as e:
-        log.warning("Не удалось опубликовать отдельный пост с итогами в канал %s: %s", target_channel, e)
-        try:
-            # Если не получилось сделать reply, пробуем без reply_to_message_id
-            if results_photo:
+            sent = True
+        except Exception as e:
+            log.warning("Не удалось отправить фото с reply_to в %s: %s", target_channel, e)
+            try:
                 await bot.send_photo(
                     chat_id=target_channel,
                     photo=results_photo,
                     caption=results_text,
                     reply_markup=results_kb
                 )
-            else:
+                sent = True
+            except Exception as e2:
+                log.warning("Не удалось отправить фото без reply_to в %s: %s. Пробуем текстом.", target_channel, e2)
+
+    if not sent:
+        try:
+            await bot.send_message(
+                chat_id=target_channel,
+                text=results_text,
+                reply_markup=results_kb,
+                reply_to_message_id=reply_to
+            )
+            sent = True
+        except Exception as e:
+            log.warning("Не удалось отправить текст итогов с reply_to в %s: %s", target_channel, e)
+            try:
                 await bot.send_message(
                     chat_id=target_channel,
                     text=results_text,
                     reply_markup=results_kb
                 )
-        except Exception as e2:
-            log.error("Ошибка при отправке итогов в канал: %s", e2)
+                sent = True
+            except Exception as e2:
+                log.error("КРИТИЧЕСКАЯ ОШИБКА: не удалось отправить итоги в канал %s: %s", target_channel, e2)
+
+
+async def finish_timed(bot: Bot, gid: int):
+    ga = get_ga(gid)
+    if ga["status"] != "active":
+        return
+    users = db.execute("SELECT user_id FROM participants WHERE giveaway_id=?", (gid,)).fetchall()
+    chosen = random.sample([u["user_id"] for u in users], min(ga["winners_cnt"], len(users)))
+    for uid in chosen:
+        db.execute("UPDATE participants SET is_winner=1 WHERE giveaway_id=? AND user_id=?", (gid, uid))
+    db.execute("UPDATE giveaways SET status='finished' WHERE id=?", (gid,))
+    db.commit()
+    await refresh_post(bot, gid)
+    await publish_results_post(bot, gid)
 
     for uid in chosen:
         try:
@@ -325,22 +341,6 @@ async def finish_timed(bot: Bot, gid: int):
                                         "С вами свяжутся организаторы.")
         except Exception:
             pass
-    # Уведомляем создателя розыгрыша
-    creator = ga["created_by"]
-    if creator:
-        try:
-            await bot.send_message(creator, f"✅ Розыгрыш #{gid} завершён! Участников: {len(users)}.\n"
-                                           + winners_report(gid))
-        except Exception:
-            pass
-
-
-def winners_report(gid: int) -> str:
-    ws = winners_of(gid)
-    if not ws:
-        return "Победителей нет."
-    return "Победители:\n" + "\n".join(
-        f"• {mention(w['user_id'], w['name'])} (id <code>{w['user_id']}</code>)" for w in ws)
 
 
 async def scheduler(bot: Bot):
@@ -411,6 +411,7 @@ async def process_join_user(bot: Bot, gid: int, user, send_func):
             db.commit()
         await send_func("🎉 <b>Поздравляем! Вы нажали первым и ПОБЕДИЛИ!</b>", back_kb)
         await refresh_post(bot, gid)
+        await publish_results_post(bot, gid)
         if ga["created_by"]:
             try:
                 await bot.send_message(ga["created_by"], f"⚡ Быстрый розыгрыш #{gid} завершён.\n" + winners_report(gid))
