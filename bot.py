@@ -57,7 +57,7 @@ except Exception:
 CHECK_SUBSCRIPTION = os.getenv("CHECK_SUBSCRIPTION", "true").lower() in ("1", "true", "yes")
 DB_PATH = os.getenv("DB_PATH", "giveaways.db").strip()
 BOT_USERNAME = ""  # сохраняется автоматически при старте бота
-DEFAULT_RESULTS_PHOTO = "https://i.ibb.co/BVjvkZ6m/GPT-Image-2-6-26-12-09-e917641a.png"
+DEFAULT_RESULTS_PHOTO = "https://iili.io/oztdSI9.jpg"
 RESULTS_PHOTO = os.getenv("RESULTS_PHOTO", "").strip() or DEFAULT_RESULTS_PHOTO
 OWNER_ID_RAW = os.getenv("OWNER_ID", "").strip()
 OWNER_ID = int(OWNER_ID_RAW) if OWNER_ID_RAW.isdigit() else None  # Ваш Telegram ID для персональной картинки
@@ -300,14 +300,13 @@ async def publish_results_post(bot: Bot, gid: int):
         ]])
 
     creator_id = ga["created_by"]
-    # Картинка итогов прикрепляется только к вашим конкурсам:
-    # 1) Если указан OWNER_ID и создатель конкурса вы (creator_id == OWNER_ID)
-    # 2) Либо если конкурс проходит в вашем основном канале (DEFAULT_CHANNEL_ID)
-    is_owner_giveaway = False
-    if OWNER_ID is not None and creator_id == OWNER_ID:
-        is_owner_giveaway = True
-    elif DEFAULT_CHANNEL_ID and str(target_channel) == str(DEFAULT_CHANNEL_ID):
-        is_owner_giveaway = True
+    # Картинка итогов прикрепляется:
+    # 1) Если OWNER_ID не задан в Render вообще — считаем, что ботом пользуется только владелец, картинка ВСЕГДА прикрепляется!
+    # 2) Если OWNER_ID задан — прикрепляем, если создатель совпадает с OWNER_ID или если конкурс в основном канале
+    is_owner_giveaway = True
+    if OWNER_ID is not None:
+        if creator_id != OWNER_ID and not (DEFAULT_CHANNEL_ID and str(target_channel).lower() in (str(DEFAULT_CHANNEL_ID).lower(), str(DEFAULT_CHANNEL_ID).lower().replace("@", ""))):
+            is_owner_giveaway = False
 
     if is_owner_giveaway:
         photo_source = RESULTS_PHOTO or DEFAULT_RESULTS_PHOTO
