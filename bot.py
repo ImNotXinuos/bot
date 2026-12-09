@@ -299,6 +299,7 @@ async def publish_results_post(bot: Bot, gid: int):
             InlineKeyboardButton(text="📌 Перейти к конкурсу", url=post_link)
         ]])
 
+    creator_id = ga["created_by"]
     # Картинка итогов прикрепляется только к вашим конкурсам:
     # 1) Если указан OWNER_ID и создатель конкурса вы (creator_id == OWNER_ID)
     # 2) Либо если конкурс проходит в вашем основном канале (DEFAULT_CHANNEL_ID)
@@ -374,7 +375,7 @@ async def finish_timed(bot: Bot, gid: int):
         db.execute("UPDATE participants SET is_winner=1 WHERE giveaway_id=? AND user_id=?", (gid, uid))
     db.execute("UPDATE giveaways SET status='finished' WHERE id=?", (gid,))
     db.commit()
-    await refresh_post(bot, gid)
+    # Не редактируем исходный пост конкурса, сразу публикуем отдельный пост с итогами
     await publish_results_post(bot, gid)
 
     for uid in chosen:
@@ -452,7 +453,7 @@ async def process_join_user(bot: Bot, gid: int, user, send_func):
             db.execute("UPDATE giveaways SET status='finished' WHERE id=?", (gid,))
             db.commit()
         await send_func("🎉 <b>Поздравляем! Вы нажали первым и ПОБЕДИЛИ!</b>", back_kb)
-        await refresh_post(bot, gid)
+        # Не редактируем исходный пост конкурса, сразу публикуем отдельный пост с итогами
         await publish_results_post(bot, gid)
         if ga["created_by"]:
             try:
