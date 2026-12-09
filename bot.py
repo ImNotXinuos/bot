@@ -57,7 +57,8 @@ except Exception:
 CHECK_SUBSCRIPTION = os.getenv("CHECK_SUBSCRIPTION", "true").lower() in ("1", "true", "yes")
 DB_PATH = os.getenv("DB_PATH", "giveaways.db").strip()
 BOT_USERNAME = ""  # сохраняется автоматически при старте бота
-RESULTS_PHOTO = os.getenv("RESULTS_PHOTO", "").strip()  # URL или file_id картинки для итогов
+DEFAULT_RESULTS_PHOTO = "https://i.ibb.co/BVjvkZ6m/GPT-Image-2-6-26-12-09-e917641a.png"
+RESULTS_PHOTO = os.getenv("RESULTS_PHOTO", "").strip() or DEFAULT_RESULTS_PHOTO
 OWNER_ID_RAW = os.getenv("OWNER_ID", "").strip()
 OWNER_ID = int(OWNER_ID_RAW) if OWNER_ID_RAW.isdigit() else None  # Ваш Telegram ID для персональной картинки
 
@@ -243,26 +244,25 @@ async def get_results_photo_input(photo_val: str):
     global _CACHED_PHOTO_BYTES, _CACHED_PHOTO_URL
     if not photo_val:
         return None
-    # Если это file_id от Telegram
+    photo_val = photo_val.strip("'\" ")
     if not photo_val.startswith("http://") and not photo_val.startswith("https://"):
         return photo_val
-    # Если это URL, скачиваем и кэшируем в память, чтобы Telegram не отклонял по лимиту 5МБ
     if _CACHED_PHOTO_BYTES is not None and _CACHED_PHOTO_URL == photo_val:
         return BufferedInputFile(_CACHED_PHOTO_BYTES, filename="results.png")
     try:
         import aiohttp
-        async with aiohttp.ClientSession() as session:
-            async with session.get(photo_val, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+        async with aiohttp.ClientSession(headers=headers) as session:
+            async with session.get(photo_val, timeout=aiohttp.ClientTimeout(total=20)) as resp:
                 if resp.status == 200:
                     _CACHED_PHOTO_BYTES = await resp.read()
                     _CACHED_PHOTO_URL = photo_val
                     log.info("Картинка итогов успешно скачана в память (%d байт)", len(_CACHED_PHOTO_BYTES))
                     return BufferedInputFile(_CACHED_PHOTO_BYTES, filename="results.png")
                 else:
-                    log.warning("Не удалось скачать картинку по ссылке %s: статус %s", photo_val, resp.status)
+                    log.error("Не удалось скачать картинку по ссылке %s: HTTP %s", photo_val, resp.status)
     except Exception as e:
-        log.warning("Ошибка при скачивании картинки итогов %s: %s", photo_val, e)
-    # Если скачать не удалось, пробуем передать как обычную ссылку
+        log.error("Исключение при скачивании картинки итогов %s: %s", photo_val, e)
     return photo_val
 
 
@@ -299,12 +299,21 @@ async def publish_results_post(bot: Bot, gid: int):
             InlineKeyboardButton(text="📌 Перейти к конкурсу", url=post_link)
         ]])
 
-    creator_id = ga["created_by"]
-    # Картинка прикрепляется, если задан RESULTS_PHOTO
-    # Если задан OWNER_ID, то только для конкурсов владельца, иначе - для всех
-    if RESULTS_PHOTO and (OWNER_ID is None or creator_id == OWNER_ID):
-        results_photo = await get_results_photo_input(RESULTS_PHOTO)
+    # Картинка итогов прикрепляется только к вашим конкурсам:
+    # 1) Если указан OWNER_ID и создатель конкурса вы (creator_id == OWNER_ID)
+    # 2) Либо если конкурс проходит в вашем основном канале (DEFAULT_CHANNEL_ID)
+    is_owner_giveaway = False
+    if OWNER_ID is not None and creator_id == OWNER_ID:
+        is_owner_giveaway = True
+    elif DEFAULT_CHANNEL_ID and str(target_channel) == str(DEFAULT_CHANNEL_ID):
+        is_owner_giveaway = True
+
+    if is_owner_giveaway:
+        photo_source = RESULTS_PHOTO or DEFAULT_RESULTS_PHOTO
+        log.info("Конкурс владельца #%s, прикрепляем картинку: %s", gid, photo_source)
+        results_photo = await get_results_photo_input(photo_source)
     else:
+        log.info("Конкурс #%s создан сторонним пользователем (%s), картинка не прикрепляется", gid, creator_id)
         results_photo = None
 
     reply_to = ga["message_id"] if ga["message_id"] else None
@@ -527,6 +536,12 @@ async def start(m: Message, bot: Bot):
     await m.answer(HELP)
 
 
+@router.message(Command("myid"))
+async def cmd_myid(m: Message):
+    uid = m.from_user.id
+    await m.answer(f"🆔 Ваш Telegram ID: <code>{uid}</code>\n\nСкопируйте его и укажите в Render в переменной <code>OWNER_ID</code>, чтобы картинка в итогах была только в ваших розыгрышах.")
+
+
 @router.message(Command("stop"))
 async def stop(m: Message, state: FSMContext):
     await state.clear()
@@ -586,8 +601,7 @@ async def check_and_save_channel(m: Message, state: FSMContext, bot: Bot, channe
     await m.answer(f"✅ Канал выбран: <b>{html.escape(chat.title)}</b>\n\nКакой розыгрыш создаём?",
                    reply_markup=kb(
                        [("⚡ Быстрый (первый нажавший)", "k:quick")],
-                       [("🎲 Обычный (счётчик виден всем)", "k:normal")],
-                       [("🙈 Скрытый (число участников скрыто)", "k:hidden")]))
+                       [("🎲 Обычный (счётчик виден всем)", "k:normal")]))
 
 
 @router.callback_query(New.kind, F.data.startswith("k:"))
