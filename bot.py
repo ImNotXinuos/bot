@@ -273,8 +273,20 @@ async def get_results_photo_input(photo_val: str):
         return photo_val
     if _CACHED_PHOTO_BYTES is not None and _CACHED_PHOTO_URL == photo_val:
         return BufferedInputFile(_CACHED_PHOTO_BYTES, filename="results.png")
-    # Пусть Telegram скачает публичный URL напрямую; не задерживаем обработчики
-    # собственным HTTP-запросом. При ошибке бот попробует запасную картинку.
+    try:
+        import aiohttp
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+        async with aiohttp.ClientSession(headers=headers) as session:
+            async with session.get(photo_val, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+                if resp.status == 200:
+                    _CACHED_PHOTO_BYTES = await resp.read()
+                    _CACHED_PHOTO_URL = photo_val
+                    log.info("Картинка итогов успешно скачана в память (%d байт)", len(_CACHED_PHOTO_BYTES))
+                    return BufferedInputFile(_CACHED_PHOTO_BYTES, filename="results.png")
+                else:
+                    log.error("Не удалось скачать картинку по ссылке %s: HTTP %s", photo_val, resp.status)
+    except Exception as e:
+        log.error("Исключение при скачивании картинки итогов %s: %s", photo_val, e)
     return photo_val
 
 
@@ -637,7 +649,7 @@ async def check_and_save_channel(m: Message, state: FSMContext, bot: Bot, channe
     await m.answer(f"✅ Канал выбран: <b>{html.escape(chat.title)}</b>\n\nКакой розыгрыш создаём?",
                    reply_markup=kb(
                        [("⚡ Быстрый (первый нажавший)", "k:quick")],
-                       [("🎲 Обычный (счётчик виден всем)", "k:normal")]))
+                       [("🎲 Обычный", "k:normal")]))
 
 
 @router.callback_query(New.kind, F.data.startswith("k:"))
@@ -945,6 +957,8 @@ async def main():
     asyncio.create_task(keep_alive())
 
     photo_source = RESULTS_PHOTO or DEFAULT_RESULTS_PHOTO
+    if photo_source:
+        asyncio.create_task(preload_results_photo(photo_source))
 
     global BOT_USERNAME
     me = await bot.get_me()
