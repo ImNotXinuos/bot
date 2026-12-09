@@ -18,8 +18,9 @@ Telegram-бот для розыгрышей в любом канале (муль
 """
 
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
 import html
+import re
 import logging
 import os
 import random
@@ -72,6 +73,11 @@ log = logging.getLogger("giveaway")
 # ───────────────────────── база данных ─────────────────────────
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
 db.row_factory = sqlite3.Row
+try:
+    db.execute("PRAGMA journal_mode=WAL;")
+    db.execute("PRAGMA synchronous=NORMAL;")
+except Exception as e:
+    pass
 db.executescript("""
 CREATE TABLE IF NOT EXISTS giveaways (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -123,11 +129,26 @@ def fmt_ts(ts: int) -> str:
 
 def parse_dt(s: str) -> int | None:
     s = s.strip()
-    for f in ("%d.%m.%Y %H:%M", "%d.%m.%y %H:%M", "%d.%m %H:%M"):
+    s = re.sub(r'[/_]', '.', s)
+    s = re.sub(r'\s+', ' ', s)
+
+    now = datetime.now(TZ)
+    # Если введено только время, например 21:00 или 20.00
+    m_time = re.fullmatch(r'(\d{1,2})[:.](\d{2})', s)
+    if m_time:
+        hour, minute = int(m_time.group(1)), int(m_time.group(2))
+        if 0 <= hour <= 23 and 0 <= minute <= 59:
+            target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            if target.timestamp() <= now.timestamp():
+                target += timedelta(days=1)
+            return int(target.timestamp())
+
+    for f in ("%d.%m.%Y %H:%M", "%d.%m.%y %H:%M", "%d.%m %H:%M",
+              "%d.%m.%Y %H.%M", "%d.%m.%y %H.%M", "%d.%m %H.%M"):
         try:
             dt = datetime.strptime(s, f)
-            if f == "%d.%m %H:%M":
-                dt = dt.replace(year=datetime.now(TZ).year)
+            if "%Y" not in f and "%y" not in f:
+                dt = dt.replace(year=now.year)
             return int(dt.replace(tzinfo=TZ).timestamp())
         except ValueError:
             continue
@@ -241,6 +262,9 @@ async def refresh_post(bot: Bot, gid: int):
 _CACHED_PHOTO_BYTES = None
 _CACHED_PHOTO_URL = None
 
+async def preload_results_photo(photo_val: str):
+    await get_results_photo_input(photo_val)
+
 async def get_results_photo_input(photo_val: str):
     global _CACHED_PHOTO_BYTES, _CACHED_PHOTO_URL
     if not photo_val:
@@ -300,32 +324,25 @@ async def publish_results_post(bot: Bot, gid: int):
             InlineKeyboardButton(text="📌 Перейти к конкурсу", url=post_link)
         ]])
 
-    creator_id = ga["created_by"]
-    # Картинка итогов прикрепляется:
-    # 1) Если OWNER_ID не задан в Render вообще — считаем, что ботом пользуется только владелец, картинка ВСЕГДА прикрепляется!
-    # 2) Если OWNER_ID задан — прикрепляем, если создатель совпадает с OWNER_ID или если конкурс в основном канале
-    is_owner_giveaway = True
-    if OWNER_ID is not None:
-        if creator_id != OWNER_ID and not (DEFAULT_CHANNEL_ID and str(target_channel).lower() in (str(DEFAULT_CHANNEL_ID).lower(), str(DEFAULT_CHANNEL_ID).lower().replace("@", ""))):
-            is_owner_giveaway = False
+    # Картинка итогов прикрепляется для ВСЕХ завершённых розыгрышей (и быстрых, и обычных)
+    photo_source = RESULTS_PHOTO or DEFAULT_RESULTS_PHOTO
+    log.info("Завершение розыгрыша #%s, прикрепляем картинку: %s", gid, photo_source)
 
-    if is_owner_giveaway:
-        photo_source = RESULTS_PHOTO or DEFAULT_RESULTS_PHOTO
-        log.info("Конкурс владельца #%s, прикрепляем картинку: %s", gid, photo_source)
-        results_photo = await get_results_photo_input(photo_source)
-    else:
-        log.info("Конкурс #%s создан сторонним пользователем (%s), картинка не прикрепляется", gid, creator_id)
-        results_photo = None
+    # Если картинка ещё не была кэширована, попробуем скачать
+    if _CACHED_PHOTO_BYTES is None and photo_source:
+        await preload_results_photo(photo_source)
 
     reply_to = ga["message_id"] if ga["message_id"] else None
+    caption_text = results_text if len(results_text) <= 1024 else results_text[:1020] + "..."
 
     sent = False
-    if results_photo:
+    if photo_source:
+        photo_input = await get_results_photo_input(photo_source)
         try:
             await bot.send_photo(
                 chat_id=target_channel,
-                photo=results_photo,
-                caption=results_text,
+                photo=photo_input,
+                caption=caption_text,
                 reply_markup=results_kb,
                 reply_to_message_id=reply_to
             )
@@ -333,10 +350,11 @@ async def publish_results_post(bot: Bot, gid: int):
         except Exception as e:
             log.warning("Не удалось отправить фото с reply_to в %s: %s", target_channel, e)
             try:
+                photo_input_retry = await get_results_photo_input(photo_source)
                 await bot.send_photo(
                     chat_id=target_channel,
-                    photo=results_photo,
-                    caption=results_text,
+                    photo=photo_input_retry,
+                    caption=caption_text,
                     reply_markup=results_kb
                 )
                 sent = True
@@ -394,7 +412,7 @@ async def scheduler(bot: Bot):
             for ga in db.execute("SELECT id FROM giveaways WHERE status='scheduled' AND post_at<=?",
                                  (t,)).fetchall():
                 await publish(bot, ga["id"])
-            for ga in db.execute("SELECT id FROM giveaways WHERE status='active' AND kind IN ('normal','hidden') "
+            for ga in db.execute("SELECT id FROM giveaways WHERE status='active' AND kind != 'quick' "
                                  "AND end_at<=?", (t,)).fetchall():
                 await finish_timed(bot, ga["id"])
         except Exception as e:
@@ -462,7 +480,7 @@ async def process_join_user(bot: Bot, gid: int, user, send_func):
                 pass
         return
 
-    # обычный или скрытый розыгрыш
+    # обычный розыгрыш
     cur = db.execute("INSERT OR IGNORE INTO participants VALUES (?,?,?,?,0)",
                      (gid, user.id, user.full_name, now_ts()))
     db.commit()
@@ -682,10 +700,24 @@ async def no_limit(cb: CallbackQuery, state: FSMContext):
 
 @router.message(New.max_participants, F.text)
 async def set_max_participants(m: Message, state: FSMContext):
-    if not m.text.isdigit() or int(m.text) < 1:
-        return await m.answer("Напишите положительное число или нажмите «Только по времени».")
+    text = m.text.strip()
+    # Если пользователь ввёл дату/время завершения сразу вместо лимита участников:
+    direct_ts = parse_dt(text)
+    if direct_ts is not None:
+        if direct_ts <= now_ts():
+            curr_str = datetime.now(TZ).strftime("%d.%m.%Y %H:%M")
+            return await m.answer(
+                f"⚠️ Указанное время уже в прошлом! Сейчас: <code>{curr_str}</code> (МСК).\n\n"
+                f"Укажите дату и время в будущем, например: <code>25.12.2026 18:00</code>"
+            )
+        await state.update_data(max_participants=None, end_at=direct_ts)
+        return await ask_post_at(m, state)
+
+    if not text.isdigit() or int(text) < 1:
+        return await m.answer("Напишите число участников, дату завершения (например: <code>25.12.2026 18:00</code>) "
+                              "или нажмите кнопку «Только по времени».")
     data = await state.get_data()
-    val = int(m.text)
+    val = int(text)
     if val < data.get("winners", 1):
         return await m.answer(f"Лимит участников не может быть меньше числа победителей ({data.get('winners', 1)}).")
     await state.update_data(max_participants=val)
@@ -702,8 +734,14 @@ async def ask_end_at(m: Message, state: FSMContext):
 @router.message(New.end_at, F.text)
 async def set_end(m: Message, state: FSMContext):
     ts = parse_dt(m.text)
-    if not ts or ts <= now_ts():
-        return await m.answer("Не понял дату или она в прошлом. Пример: <code>25.12.2026 18:00</code>")
+    if not ts:
+        return await m.answer("Не понял дату. Пример: <code>25.12.2026 18:00</code> или <code>21:00</code>")
+    if ts <= now_ts():
+        curr_str = datetime.now(TZ).strftime("%d.%m.%Y %H:%M")
+        return await m.answer(
+            f"⚠️ Указанное время уже в прошлом! Сейчас: <code>{curr_str}</code> (МСК).\n\n"
+            f"Укажите дату и время в будущем, например: <code>25.12.2026 18:00</code>"
+        )
     await state.update_data(end_at=ts)
     await ask_post_at(m, state)
 
@@ -724,8 +762,14 @@ async def post_now(cb: CallbackQuery, state: FSMContext):
 @router.message(New.post_at, F.text)
 async def set_post_at(m: Message, state: FSMContext):
     ts = parse_dt(m.text)
-    if not ts or ts <= now_ts():
-        return await m.answer("Не понял дату или она в прошлом. Пример: <code>20.12.2026 12:00</code>")
+    if not ts:
+        return await m.answer("Не понял дату. Пример: <code>20.12.2026 12:00</code> или <code>15:00</code>")
+    if ts <= now_ts():
+        curr_str = datetime.now(TZ).strftime("%d.%m.%Y %H:%M")
+        return await m.answer(
+            f"⚠️ Время публикации уже в прошлом! Сейчас: <code>{curr_str}</code> (МСК).\n\n"
+            f"Нажмите кнопку «🚀 Сейчас» или укажите дату в будущем."
+        )
     d = await state.get_data()
     if d.get("end_at") and ts >= d["end_at"]:
         return await m.answer("Публикация должна быть раньше подведения итогов.")
@@ -741,9 +785,7 @@ async def show_preview(m: Message, state: FSMContext):
             "end_at": d["end_at"], "status": "active", "button": d["button"]}
     cap = "👀 <b>Так будет выглядеть пост:</b>\n\n" + post_caption(fake)
     when = "сразу" if d["post_at"] <= now_ts() + 5 else fmt_ts(d["post_at"])
-    kind_label = ("быстрый" if d["kind"] == "quick"
-                  else "со счётчиком" if d["kind"] == "normal"
-                  else "скрытый (без счётчика)")
+    kind_label = ("быстрый" if d["kind"] == "quick" else "обычный")
     cap += f"\n\n— канал: <b>{html.escape(d.get('channel_title', 'Выбранный канал'))}</b>"
     cap += f"\n— тип: {kind_label}\n— кнопка: «{html.escape(d['button'])}»"
     if d.get("max_participants"):
@@ -797,15 +839,13 @@ async def list_ga(m: Message):
         return await m.answer("У вас нет активных розыгрышей. Создать: /new")
     lines = ["📋 <b>Ваши активные розыгрыши:</b>\n"]
     for g in rows:
-        kind = ("⚡ быстрый" if g["kind"] == "quick"
-                else "🎲 обычный" if g["kind"] == "normal"
-                else "🙈 скрытый")
+        kind = "⚡ быстрый" if g["kind"] == "quick" else "🎲 обычный"
         cnt = count_participants(g['id'])
         st = (f"публикация {fmt_ts(g['post_at'])}" if g["status"] == "scheduled"
               else f"идёт, участников: {cnt}")
         if g["max_participants"]:
             st += f"/{g['max_participants']}"
-        if g["kind"] in ("normal", "hidden"):
+        if g["kind"] == "normal":
             st += f", итоги {fmt_ts(g['end_at'])}"
         lines.append(f"#{g['id']} {kind} — {st}")
     await m.answer("\n".join(lines))
@@ -819,7 +859,7 @@ async def finish_cmd(m: Message, bot: Bot):
     except (IndexError, ValueError):
         return await m.answer("Пример: /finish 3")
     ga = get_ga(gid)
-    if not ga or ga["created_by"] != uid or ga["status"] != "active" or ga["kind"] not in ("normal", "hidden"):
+    if not ga or ga["created_by"] != uid or ga["status"] != "active" or ga["kind"] != "normal":
         return await m.answer("Такого идущего розыгрыша нет или вы не являетесь его создателем.")
     await finish_timed(bot, gid)
     await m.answer(f"🏁 Итоги розыгрыша #{gid} подведены досрочно.")
@@ -860,6 +900,24 @@ async def start_web_server():
     await site.start()
     log.info("Web-сервер запущен на порту %s", port)
 
+async def keep_alive():
+    """Периодический пинг веб-сервера для предотвращения засыпания контейнера Render."""
+    await asyncio.sleep(10)
+    render_url = os.getenv("RENDER_EXTERNAL_URL", "").strip()
+    port = int(os.getenv("PORT", 8080))
+    ping_url = render_url if render_url.startswith("http") else f"http://127.0.0.1:{port}"
+    log.info("Запущен keep-alive пинг: %s", ping_url)
+    import aiohttp
+    while True:
+        try:
+            async with aiohttp.ClientSession() as s:
+                async with s.get(ping_url, timeout=aiohttp.ClientTimeout(total=10)) as r:
+                    log.debug("Keep-alive ping status: %s", r.status)
+        except Exception as e:
+            log.debug("Keep-alive ping notice: %s", e)
+        await asyncio.sleep(300)
+
+
 # ───────────────────────── запуск ─────────────────────────
 async def main():
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
@@ -867,6 +925,12 @@ async def main():
     dp.include_router(router)
     asyncio.create_task(scheduler(bot))
     asyncio.create_task(start_web_server())
+    asyncio.create_task(keep_alive())
+
+    photo_source = RESULTS_PHOTO or DEFAULT_RESULTS_PHOTO
+    if photo_source:
+        asyncio.create_task(preload_results_photo(photo_source))
+
     global BOT_USERNAME
     me = await bot.get_me()
     BOT_USERNAME = me.username
