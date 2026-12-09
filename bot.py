@@ -128,7 +128,7 @@ def fmt_ts(ts: int) -> str:
 
 def parse_dt(s: str) -> int | None:
     s = s.strip()
-    s = re.sub(r'[/_]', '.', s)
+    s = re.sub(r'[/_\-]', '.', s)
     s = re.sub(r'\s+', ' ', s)
 
     now = datetime.now(TZ)
@@ -141,6 +141,17 @@ def parse_dt(s: str) -> int | None:
             if target.timestamp() <= now.timestamp():
                 target += timedelta(days=1)
             return int(target.timestamp())
+
+    # Если введена только дата без времени: например 25.12 или 25.12.2026
+    for f_date in ("%d.%m.%Y", "%d.%m.%y", "%d.%m"):
+        try:
+            dt = datetime.strptime(s, f_date)
+            if "%Y" not in f_date and "%y" not in f_date:
+                dt = dt.replace(year=now.year)
+            dt = dt.replace(hour=23, minute=59, tzinfo=TZ)
+            return int(dt.timestamp())
+        except ValueError:
+            pass
 
     for f in ("%d.%m.%Y %H:%M", "%d.%m.%y %H:%M", "%d.%m %H:%M",
               "%d.%m.%Y %H.%M", "%d.%m.%y %H.%M", "%d.%m %H.%M"):
@@ -950,6 +961,11 @@ async def keep_alive():
         except Exception as e:
             log.debug("Keep-alive ping notice: %s", e)
         await asyncio.sleep(300)
+
+
+@router.message()
+async def unknown_message(m: Message):
+    await m.answer("Я не понял сообщение. Если вы создавали розыгрыш и процесс сбился, введите /stop и начните заново через /new.")
 
 
 # ───────────────────────── запуск ─────────────────────────
