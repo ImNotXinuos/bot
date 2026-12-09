@@ -39,9 +39,11 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     Message,
 )
-from dotenv import load_dotenv
-
-load_dotenv()
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
 
 # ───────────────────────── конфигурация ─────────────────────────
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
@@ -55,6 +57,9 @@ except Exception:
 CHECK_SUBSCRIPTION = os.getenv("CHECK_SUBSCRIPTION", "true").lower() in ("1", "true", "yes")
 DB_PATH = os.getenv("DB_PATH", "giveaways.db").strip()
 BOT_USERNAME = ""  # сохраняется автоматически при старте бота
+RESULTS_PHOTO = os.getenv("RESULTS_PHOTO", "").strip()  # URL или file_id картинки для итогов
+OWNER_ID_RAW = os.getenv("OWNER_ID", "").strip()
+OWNER_ID = int(OWNER_ID_RAW) if OWNER_ID_RAW.isdigit() else None  # Ваш Telegram ID для персональной картинки
 
 if not BOT_TOKEN:
     raise SystemExit("Заполните BOT_TOKEN в переменных окружения на Render!")
@@ -241,6 +246,79 @@ async def finish_timed(bot: Bot, gid: int):
     db.execute("UPDATE giveaways SET status='finished' WHERE id=?", (gid,))
     db.commit()
     await refresh_post(bot, gid)
+
+    # Публикация итогов отдельным постом в канале
+    target_channel = ga["channel_id"] or DEFAULT_CHANNEL_ID
+    ws = winners_of(gid)
+    if ws:
+        title = "🏆 Победитель" if len(ws) == 1 else "🏆 Победители"
+        winners_list = "\n".join(f"{i}. {mention(w['user_id'], w['name'])}" for i, w in enumerate(ws, 1))
+        results_text = (
+            f"🎉 <b>Итоги розыгрыша!</b>\n\n"
+            f"Конкурс завершён. Всего участников: <b>{len(users)}</b>.\n\n"
+            f"<b>{title}:</b>\n{winners_list}\n\n"
+            f"Поздравляем победителей! 🥳"
+        )
+    else:
+        results_text = (
+            f"🏁 <b>Итоги розыгрыша!</b>\n\n"
+            f"Конкурс завершён, но участников не было 😔"
+        )
+
+    # Кнопка перехода к исходному посту с конкурсом (если доступна ссылка)
+    post_link = get_channel_or_post_link(ga)
+    results_kb = None
+    if post_link:
+        results_kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="📌 Перейти к конкурсу", url=post_link)
+        ]])
+
+    # Картинка для итогов:
+    # Если в Render задан OWNER_ID, картинка RESULTS_PHOTO прикрепится ТОЛЬКО к вашим конкурсам.
+    # Если конкурс создал другой пользователь, пост выйдет без этой картинки (или без картинки, если у него её нет).
+    creator_id = ga["created_by"]
+    if RESULTS_PHOTO and (OWNER_ID is None or creator_id == OWNER_ID):
+        results_photo = RESULTS_PHOTO
+    else:
+        results_photo = None
+
+    try:
+        reply_to = ga["message_id"] if ga["message_id"] else None
+        if results_photo:
+            await bot.send_photo(
+                chat_id=target_channel,
+                photo=results_photo,
+                caption=results_text,
+                reply_markup=results_kb,
+                reply_to_message_id=reply_to
+            )
+        else:
+            await bot.send_message(
+                chat_id=target_channel,
+                text=results_text,
+                reply_markup=results_kb,
+                reply_to_message_id=reply_to
+            )
+    except Exception as e:
+        log.warning("Не удалось опубликовать отдельный пост с итогами в канал %s: %s", target_channel, e)
+        try:
+            # Если не получилось сделать reply, пробуем без reply_to_message_id
+            if results_photo:
+                await bot.send_photo(
+                    chat_id=target_channel,
+                    photo=results_photo,
+                    caption=results_text,
+                    reply_markup=results_kb
+                )
+            else:
+                await bot.send_message(
+                    chat_id=target_channel,
+                    text=results_text,
+                    reply_markup=results_kb
+                )
+        except Exception as e2:
+            log.error("Ошибка при отправке итогов в канал: %s", e2)
+
     for uid in chosen:
         try:
             await bot.send_message(uid, "🎉 Поздравляем! Вы победили в розыгрыше. "
