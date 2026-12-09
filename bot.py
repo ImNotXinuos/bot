@@ -235,6 +235,37 @@ async def refresh_post(bot: Bot, gid: int):
             log.warning("Не удалось обновить пост #%s: %s", gid, e)
 
 
+
+_CACHED_PHOTO_BYTES = None
+_CACHED_PHOTO_URL = None
+
+async def get_results_photo_input(photo_val: str):
+    global _CACHED_PHOTO_BYTES, _CACHED_PHOTO_URL
+    if not photo_val:
+        return None
+    # Если это file_id от Telegram
+    if not photo_val.startswith("http://") and not photo_val.startswith("https://"):
+        return photo_val
+    # Если это URL, скачиваем и кэшируем в память, чтобы Telegram не отклонял по лимиту 5МБ
+    if _CACHED_PHOTO_BYTES is not None and _CACHED_PHOTO_URL == photo_val:
+        return BufferedInputFile(_CACHED_PHOTO_BYTES, filename="results.png")
+    try:
+        import aiohttp
+        async with aiohttp.ClientSession() as session:
+            async with session.get(photo_val, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                if resp.status == 200:
+                    _CACHED_PHOTO_BYTES = await resp.read()
+                    _CACHED_PHOTO_URL = photo_val
+                    log.info("Картинка итогов успешно скачана в память (%d байт)", len(_CACHED_PHOTO_BYTES))
+                    return BufferedInputFile(_CACHED_PHOTO_BYTES, filename="results.png")
+                else:
+                    log.warning("Не удалось скачать картинку по ссылке %s: статус %s", photo_val, resp.status)
+    except Exception as e:
+        log.warning("Ошибка при скачивании картинки итогов %s: %s", photo_val, e)
+    # Если скачать не удалось, пробуем передать как обычную ссылку
+    return photo_val
+
+
 async def publish_results_post(bot: Bot, gid: int):
     ga = get_ga(gid)
     if not ga:
@@ -269,8 +300,10 @@ async def publish_results_post(bot: Bot, gid: int):
         ]])
 
     creator_id = ga["created_by"]
+    # Картинка прикрепляется, если задан RESULTS_PHOTO
+    # Если задан OWNER_ID, то только для конкурсов владельца, иначе - для всех
     if RESULTS_PHOTO and (OWNER_ID is None or creator_id == OWNER_ID):
-        results_photo = RESULTS_PHOTO
+        results_photo = await get_results_photo_input(RESULTS_PHOTO)
     else:
         results_photo = None
 
