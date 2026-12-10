@@ -133,6 +133,12 @@ try:
 except Exception:
     pass
 
+try:
+    db.execute("ALTER TABLE giveaways ADD COLUMN extra_channels TEXT")
+    db.commit()
+except Exception:
+    pass
+
 
 def now_ts() -> int:
     return int(datetime.now(TZ).timestamp())
@@ -145,7 +151,7 @@ def fmt_ts(ts: int) -> str:
 def parse_dt(s: str) -> int | None:
     s = s.strip()
     s = re.sub(r'[/_\-]', '.', s)
-    s = re.sub(r'\s+', ' ', s)
+    s = re.sub(r'\s ', ' ', s)
 
     now = datetime.now(TZ)
     # Если введено только время, например 21:00 или 20.00
@@ -155,7 +161,7 @@ def parse_dt(s: str) -> int | None:
         if 0 <= hour <= 23 and 0 <= minute <= 59:
             target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
             if target.timestamp() <= now.timestamp():
-                target += timedelta(days=1)
+                target  = timedelta(days=1)
             return int(target.timestamp())
 
     # Если введена только дата без времени: например 25.12 или 25.12.2026
@@ -214,12 +220,12 @@ def winners_report(gid: int) -> str:
 def post_caption(ga) -> str:
     body = ga["text"]
     if ga["kind"] == "quick":
-        body += "\n\n⚡ <b>Быстрый розыгрыш:</b> побеждает первый, кто нажмёт кнопку!"
+        body  = "\n\n⚡ <b>Быстрый розыгрыш:</b> побеждает первый, кто нажмёт кнопку!"
     else:
-        body += f"\n\n🎁 Победителей: <b>{ga['winners_cnt']}</b>"
+        body  = f"\n\n🎁 Победителей: <b>{ga['winners_cnt']}</b>"
         if ga["max_participants"]:
-            body += f"\n🎯 Лимит участников: <b>{ga['max_participants']}</b>"
-        body += f"\n⏰ Итоги: <b>{fmt_ts(ga['end_at'])}</b>"
+            body  = f"\n🎯 Лимит участников: <b>{ga['max_participants']}</b>"
+        body  = f"\n⏰ Итоги: <b>{fmt_ts(ga['end_at'])}</b>"
     return body
 
 
@@ -515,18 +521,54 @@ async def process_join_user(bot: Bot, gid: int, user, send_func, ip_address: str
         return await send_func("⛔ Розыгрыш уже завершён — участвовать нельзя.", back_kb)
 
     target_channel = ga["channel_id"] or DEFAULT_CHANNEL_ID
-    if CHECK_SUBSCRIPTION and not await is_subscribed(bot, target_channel, user.id):
-        sub_kb = None
-        if channel_link:
-            sub_kb = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="📢 Подписаться на канал", url=channel_link)],
-                [InlineKeyboardButton(text="🔄 Проверить подписку", url=f"https://t.me/{BOT_USERNAME}?start=join_{gid}")]
-            ])
-        return await send_func(
-            "⚠️ <b>Вы не подписаны на канал!</b>\n\n"
-            "Чтобы участвовать в розыгрыше, подпишитесь на канал и нажмите кнопку снова.",
-            sub_kb
-        )
+    
+    # Сбор всех каналов для проверки (основной   каналы партнёров)
+    all_channels_to_check = [target_channel]
+    extra_ch_raw = ""
+    try:
+        extra_ch_raw = ga["extra_channels"] or ""
+    except Exception:
+        pass
+
+    if extra_ch_raw:
+        for ech in str(extra_ch_raw).split(","):
+            ech = ech.strip()
+            if ech and ech not in all_channels_to_check:
+                all_channels_to_check.append(ech)
+
+    if CHECK_SUBSCRIPTION:
+        unsub_channels = []
+        for ch in all_channels_to_check:
+            if not await is_subscribed(bot, ch, user.id):
+                unsub_channels.append(ch)
+
+        if unsub_channels:
+            sub_buttons = []
+            for idx, ch in enumerate(unsub_channels, 1):
+                btn_url = f"https://t.me/{ch[1:]}" if ch.startswith("@") else None
+                title_lbl = f"📢 Подписаться на канал {idx}"
+                if not btn_url:
+                    try:
+                        c_info = await bot.get_chat(ch)
+                        if c_info.username:
+                            btn_url = f"https://t.me/{c_info.username}"
+                        elif c_info.invite_link:
+                            btn_url = c_info.invite_link
+                        if c_info.title:
+                            title_lbl = f"📢 {c_info.title}"
+                    except Exception:
+                        pass
+                if btn_url:
+                    sub_buttons.append([InlineKeyboardButton(text=title_lbl, url=btn_url)])
+
+            sub_buttons.append([InlineKeyboardButton(text="🔄 Проверить подписку", url=f"https://t.me/{BOT_USERNAME}?start=join_{gid}")])
+            sub_kb = InlineKeyboardMarkup(inline_keyboard=sub_buttons)
+
+            return await send_func(
+                "⚠️ <b>Вы подписаны не на все каналы спонсоров!</b>\n\n"
+                "Для участия в совместном розыгрыше необходимо быть подписанным на все каналы ниже:",
+                sub_kb
+            )
 
     # Проверка, участвует ли уже сам пользователь
     existing_user = db.execute("SELECT user_id FROM participants WHERE giveaway_id=? AND user_id=?",
@@ -567,7 +609,7 @@ async def process_join_user(bot: Bot, gid: int, user, send_func, ip_address: str
             db.commit()
         if ga["created_by"]:
             try:
-                await bot.send_message(ga["created_by"], f"⚡ Быстрый розыгрыш #{gid} завершён.\n" + winners_report(gid))
+                await bot.send_message(ga["created_by"], f"⚡ Быстрый розыгрыш #{gid} завершён.\n"   winners_report(gid))
             except Exception:
                 pass
         return
@@ -599,6 +641,7 @@ async def on_join(cb: CallbackQuery, bot: Bot):
 # ───────────────────────── создание розыгрыша ─────────────────────────
 class New(StatesGroup):
     channel = State()
+    extra_channels = State()
     kind = State()
     photo = State()
     text = State()
@@ -696,9 +739,9 @@ async def list_ga(m: Message, state: FSMContext):
         st = (f"публикация {fmt_ts(g['post_at'])}" if g["status"] == "scheduled"
               else f"идёт, участников: {cnt}")
         if g["max_participants"]:
-            st += f"/{g['max_participants']}"
+            st  = f"/{g['max_participants']}"
         if g["kind"] == "normal":
-            st += f", итоги {fmt_ts(g['end_at'])}"
+            st  = f", итоги {fmt_ts(g['end_at'])}"
         lines.append(f"#{g['id']} {kind} — {st}")
     await m.answer("\n".join(lines))
 
@@ -760,9 +803,9 @@ async def set_channel_forward(m: Message, state: FSMContext, bot: Bot):
 async def set_channel_text(m: Message, state: FSMContext, bot: Bot):
     raw = m.text.strip()
     if "/" in raw and not raw.startswith("@") and not raw.startswith("-"):
-        raw = "@" + raw.rstrip("/").split("/")[-1]
+        raw = "@"   raw.rstrip("/").split("/")[-1]
     if not raw.startswith("@") and not raw.startswith("-"):
-        raw = "@" + raw
+        raw = "@"   raw
     await check_and_save_channel(m, state, bot, raw, raw)
 
 
@@ -789,12 +832,78 @@ async def check_and_save_channel(m: Message, state: FSMContext, bot: Bot, channe
         return await m.answer(f"❌ Не удалось получить доступ к каналу: <code>{html.escape(str(e))}</code>\n\n"
                               f"Убедитесь, что канал существует, имя указано правильно и бот добавлен туда как администратор.")
 
-    await state.set_state(New.kind)
-    await m.answer(f"✅ Канал выбран: <b>{html.escape(chat.title)}</b>\n\nКакой розыгрыш создаём?",
-                   reply_markup=kb(
-                       [("⚡ Быстрый (первый нажавший)", "k:quick")],
-                       [("🎲 Обычный", "k:normal")]))
+    await state.set_state(New.extra_channels)
+    await m.answer(
+        f"✅ Основной канал: <b>{html.escape(chat.title)}</b>\n\n"
+        "🤝 <b>Совместный розыгрыш (дополнительные каналы)?</b>\n\n"
+        "Нужно ли обязать участников подписаться на канал партнёра/спонсора?\n"
+        "• Отправьте <code>@юзернейм</code> канала партнёра (или несколько через пробел)\n"
+        "• Или нажмите кнопку <b>«Пропустить»</b>, если конкурс только для вашего канала.\n\n"
+        "<i>⚠️ Важно: чтобы бот мог проверить подписку на канал партнёра, он должен быть добавлен туда администратором!</i>",
+        reply_markup=kb([("➡️ Пропустить (только мой канал)", "extra:none")])
+    )
 
+
+@router.callback_query(New.extra_channels, F.data == "extra:none")
+async def extra_channels_skip(cb: CallbackQuery, state: FSMContext):
+    await state.update_data(extra_channels="")
+    await cb.answer("Без доп. каналов")
+    await state.set_state(New.kind)
+    await cb.message.answer(
+        "Какой розыгрыш создаём?",
+        reply_markup=kb(
+            [("⚡ Быстрый (первый нажавший)", "k:quick")],
+            [("🎲 Обычный", "k:normal")]
+        )
+    )
+
+
+@router.message(New.extra_channels, F.text)
+async def extra_channels_input(m: Message, state: FSMContext, bot: Bot):
+    raw_channels = m.text.replace(",", " ").split()
+    valid_channels = []
+    
+    for ch in raw_channels:
+        ch = ch.strip()
+        if not ch:
+            continue
+        if "/" in ch and not ch.startswith("@") and not ch.startswith("-"):
+            ch = "@"   ch.rstrip("/").split("/")[-1]
+        if not ch.startswith("@") and not ch.startswith("-"):
+            ch = "@"   ch
+            
+        try:
+            chat_obj = await bot.get_chat(ch)
+            bot_member = await bot.get_chat_member(chat_obj.id, (await bot.get_me()).id)
+            if bot_member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
+                return await m.answer(
+                    f"❌ В канале партнёра <b>{html.escape(chat_obj.title or ch)}</b> бот не является администратором!\n\n"
+                    f"Попросите владельца канала добавить @{BOT_USERNAME} в администраторы (для проверки подписок), "
+                    f"после чего отправьте @username снова или нажмите «Пропустить».",
+                    reply_markup=kb([("➡️ Пропустить (без этого канала)", "extra:none")])
+                )
+            valid_channels.append(ch)
+        except Exception as e:
+            return await m.answer(
+                f"❌ Не удалось получить доступ к каналу <code>{html.escape(ch)}</code>: {html.escape(str(e))}\n\n"
+                f"Убедитесь, что имя указано верно и бот добавлен в канал.",
+                reply_markup=kb([("➡️ Пропустить (без партнёров)", "extra:none")])
+            )
+            
+    if not valid_channels:
+        return await m.answer("Укажите хотя бы один @username канала или нажмите «Пропустить».")
+        
+    extra_str = ",".join(valid_channels)
+    await state.update_data(extra_channels=extra_str)
+    await state.set_state(New.kind)
+    await m.answer(
+        f"✅ Дополнительные каналы спонсоров добавлены: <b>{html.escape(' '.join(valid_channels))}</b>\n\n"
+        "Какой розыгрыш создаём?",
+        reply_markup=kb(
+            [("⚡ Быстрый (первый нажавший)", "k:quick")],
+            [("🎲 Обычный", "k:normal")]
+        )
+    )
 
 @router.callback_query(New.kind, F.data.startswith("k:"))
 async def set_kind(cb: CallbackQuery, state: FSMContext):
@@ -956,14 +1065,16 @@ async def show_preview(m: Message, state: FSMContext):
     fake = {"id": 0, "kind": d["kind"], "text": d["text"], "winners_cnt": d["winners"],
             "max_participants": d.get("max_participants"),
             "end_at": d["end_at"], "status": "active", "button": d["button"]}
-    cap = "👀 <b>Так будет выглядеть пост:</b>\n\n" + post_caption(fake)
-    when = "сразу" if d["post_at"] <= now_ts() + 5 else fmt_ts(d["post_at"])
+    cap = "👀 <b>Так будет выглядеть пост:</b>\n\n"   post_caption(fake)
+    when = "сразу" if d["post_at"] <= now_ts()   5 else fmt_ts(d["post_at"])
     kind_label = ("быстрый" if d["kind"] == "quick" else "обычный")
-    cap += f"\n\n— канал: <b>{html.escape(d.get('channel_title', 'Выбранный канал'))}</b>"
-    cap += f"\n— тип: {kind_label}\n— кнопка: «{html.escape(d['button'])}»"
+    cap  = f"\n\n— канал: <b>{html.escape(d.get('channel_title', 'Выбранный канал'))}</b>"
+    if d.get("extra_channels"):
+        cap  = f"\n— спонсоры: <b>{html.escape(d['extra_channels'])}</b>"
+    cap  = f"\n— тип: {kind_label}\n— кнопка: «{html.escape(d['button'])}»"
     if d.get("max_participants"):
-        cap += f"\n— лимит участников: {d['max_participants']}"
-    cap += f"\n— публикация: {when}"
+        cap  = f"\n— лимит участников: {d['max_participants']}"
+    cap  = f"\n— публикация: {when}"
     markup = kb([("✅ Опубликовать / запланировать", "ok")], [("❌ Отмена", "no")])
     if d["photo"]:
         await m.answer_photo(d["photo"], caption=cap[:1024], reply_markup=markup)
@@ -983,14 +1094,14 @@ async def confirm_ok(cb: CallbackQuery, state: FSMContext, bot: Bot):
     d = await state.get_data()
     await state.clear()
     cur = db.execute(
-        "INSERT INTO giveaways (channel_id,kind,text,photo,button,winners_cnt,max_participants,post_at,end_at,status,created_by) "
-        "VALUES (?,?,?,?,?,?,?,?,?, 'scheduled', ?)",
+        "INSERT INTO giveaways (channel_id,kind,text,photo,button,winners_cnt,max_participants,post_at,end_at,status,created_by,extra_channels) "
+        "VALUES (?,?,?,?,?,?,?,?,?, 'scheduled', ?, ?)",
         (d["channel_id"], d["kind"], d["text"], d["photo"], d["button"], d["winners"], d.get("max_participants"), d["post_at"], d["end_at"],
-         cb.from_user.id))
+         cb.from_user.id, d.get("extra_channels", "")))
     db.commit()
     gid = cur.lastrowid
     await cb.answer()
-    if d["post_at"] <= now_ts() + 5:
+    if d["post_at"] <= now_ts()   5:
         try:
             await publish(bot, gid)
             await cb.message.answer(f"🚀 Розыгрыш #{gid} опубликован в канале!")
@@ -1117,169 +1228,4 @@ async def handle_webapp_page(request):
             }} catch (e) {{}}
 
             if (!uuid || uuid.length < 16) {{
-                if (window.crypto && window.crypto.randomUUID) {{
-                    uuid = window.crypto.randomUUID();
-                }} else {{
-                    uuid = 'dev-' + Math.random().toString(36).substring(2, 15) + '-' + Date.now().toString(36);
-                }}
-                try {{
-                    localStorage.setItem('tg_device_uuid', uuid);
-                }} catch (e) {{}}
-            }}
-            return uuid;
-        }}
-
-        async function register() {{
-            const initData = tg.initData;
-            const gid = "{gid}";
-            if (!initData) {{
-                document.getElementById('spinner').style.display = 'none';
-                document.getElementById('status').innerText = 'Откройте регистрацию внутри Telegram!';
-                document.getElementById('closeBtn').style.display = 'inline-block';
-                return;
-            }}
-
-            const deviceId = getOrCreateDeviceUUID();
-
-            try {{
-                const res = await fetch('/api/webapp-join', {{
-                    method: 'POST',
-                    headers: {{ 'Content-Type': 'application/json' }},
-                    body: JSON.stringify({{ initData: initData, gid: gid, device_id: deviceId }})
-                }});
-                const data = await res.json();
-                document.getElementById('spinner').style.display = 'none';
-                document.getElementById('status').innerHTML = data.message || (data.ok ? '✅ Успешно!' : '❌ Ошибка');
-                document.getElementById('closeBtn').style.display = 'inline-block';
-
-                if (data.ok) {{
-                    setTimeout(() => {{
-                        tg.close();
-                    }}, 1500);
-                }}
-            }} catch (e) {{
-                document.getElementById('spinner').style.display = 'none';
-                document.getElementById('status').innerText = 'Ошибка соединения с сервером.';
-                document.getElementById('closeBtn').style.display = 'inline-block';
-            }}
-        }}
-
-        register();
-    </script>
-</body>
-</html>"""
-    return web.Response(text=html_content, content_type="text/html", charset="utf-8")
-
-class SimpleUserObj:
-    def __init__(self, uid: int, full_name: str, username: str | None = None):
-        self.id = uid
-        self.full_name = full_name
-        self.username = username
-
-async def handle_webapp_join(request: web.Request):
-    try:
-        data = await request.json()
-        init_data = data.get("initData", "")
-        gid = int(data.get("gid", 0))
-        device_id = str(data.get("device_id", "")).strip() or None
-    except Exception:
-        return web.json_response({"ok": False, "message": "Некорректный запрос"}, status=400)
-
-    val = validate_webapp_init_data(init_data, BOT_TOKEN)
-    if not val or "user" not in val:
-        return web.json_response({"ok": False, "message": "Недействительная сессия Telegram"}, status=403)
-
-    user_info = val["user"]
-    uid = user_info.get("id")
-    first_name = user_info.get("first_name", "")
-    last_name = user_info.get("last_name", "")
-    full_name = f"{first_name} {last_name}".strip() or "Пользователь"
-    user_obj = SimpleUserObj(uid, full_name, user_info.get("username"))
-
-    ip = get_client_ip(request)
-    log.info("WebApp попытка участия: user=%s (%s), gid=%s, IP=%s, DeviceID=%s", uid, full_name, gid, ip, device_id)
-
-    reply_result = {"text": "", "ok": True}
-    async def webapp_reply(msg: str, kb_markup=None):
-        reply_result["text"] = msg
-        if "Использование других аккаунтов" in msg or "завершён" in msg or "не подписаны" in msg:
-            reply_result["ok"] = False
-
-    if GLOBAL_BOT_INSTANCE:
-        await process_join_user(GLOBAL_BOT_INSTANCE, gid, user_obj, webapp_reply, ip_address=ip, device_id=device_id)
-        # Также отправляем уведомление пользователю в личку от бота, если он начал с ним диалог
-        try:
-            ga = get_ga(gid)
-            channel_link = get_channel_or_post_link(ga) if ga else None
-            back_kb = None
-            if channel_link:
-                back_kb = InlineKeyboardMarkup(inline_keyboard=[[
-                    InlineKeyboardButton(text="📢 Вернуться в канал", url=channel_link)
-                ]])
-            await GLOBAL_BOT_INSTANCE.send_message(uid, reply_result["text"], reply_markup=back_kb)
-        except Exception:
-            pass
-    else:
-        reply_result = {"ok": False, "text": "Бот временно недоступен"}
-
-    return web.json_response({"ok": reply_result["ok"], "message": reply_result["text"]})
-
-async def start_web_server():
-    port = int(os.getenv("PORT", 8080))
-    app = web.Application()
-    app.router.add_get("/", handle_ping)
-    app.router.add_get("/webapp", handle_webapp_page)
-    app.router.add_post("/api/webapp-join", handle_webapp_join)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", port)
-    await site.start()
-    log.info("Web-сервер запущен на порту %s (с поддержкой WebApp)", port)
-
-async def keep_alive():
-    """Периодический пинг веб-сервера для предотвращения засыпания контейнера Render."""
-    await asyncio.sleep(10)
-    render_url = os.getenv("RENDER_EXTERNAL_URL", "").strip()
-    port = int(os.getenv("PORT", 8080))
-    ping_url = render_url if render_url.startswith("http") else f"http://127.0.0.1:{port}"
-    log.info("Запущен keep-alive пинг: %s", ping_url)
-    import aiohttp
-    while True:
-        try:
-            async with aiohttp.ClientSession() as s:
-                async with s.get(ping_url, timeout=aiohttp.ClientTimeout(total=10)) as r:
-                    log.debug("Keep-alive ping status: %s", r.status)
-        except Exception as e:
-            log.debug("Keep-alive ping notice: %s", e)
-        await asyncio.sleep(300)
-
-
-@router.message()
-async def unknown_message(m: Message):
-    await m.answer("Я не понял сообщение. Если вы создавали розыгрыш и процесс сбился, введите /stop и начните заново через /new.")
-
-
-# ───────────────────────── запуск ─────────────────────────
-async def main():
-    global GLOBAL_BOT_INSTANCE
-    bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-    GLOBAL_BOT_INSTANCE = bot
-    dp = Dispatcher()
-    dp.include_router(router)
-    asyncio.create_task(scheduler(bot))
-    asyncio.create_task(start_web_server())
-    asyncio.create_task(keep_alive())
-
-    photo_source = RESULTS_PHOTO or DEFAULT_RESULTS_PHOTO
-    if photo_source:
-        asyncio.create_task(preload_results_photo(photo_source))
-
-    global BOT_USERNAME
-    me = await bot.get_me()
-    BOT_USERNAME = me.username
-    log.info("Бот @%s запущен. Остановить — Ctrl+C", me.username)
-    await dp.start_polling(bot)
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
+                if (window.crypto
