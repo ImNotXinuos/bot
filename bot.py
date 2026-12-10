@@ -233,12 +233,8 @@ def get_channel_or_post_link(ga) -> str | None:
 
 def post_keyboard(ga) -> InlineKeyboardMarkup | None:
     label = ga["button"]
-    render_url = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
-    # Если указан URL сервиса, используем WebApp кнопку для точной проверки реального IP устройства
-    if render_url and render_url.startswith("http"):
-        from aiogram.types import WebAppInfo
-        btn = InlineKeyboardButton(text=label, web_app=WebAppInfo(url=f"{render_url}/webapp?gid={ga['id']}"))
-    elif BOT_USERNAME:
+    # В каналах Telegram разрешены ТОЛЬКО обычные url-ссылки!
+    if BOT_USERNAME:
         btn = InlineKeyboardButton(text=label, url=f"https://t.me/{BOT_USERNAME}?start=join_{ga['id']}")
     else:
         btn = InlineKeyboardButton(text=label, callback_data=f"join:{ga['id']}")
@@ -606,9 +602,22 @@ async def start(m: Message, bot: Bot, state: FSMContext):
     if len(parts) > 1 and parts[1].startswith("join_"):
         try:
             gid = int(parts[1].replace("join_", ""))
-            async def reply(msg: str, kb_markup):
-                await m.answer(msg, reply_markup=kb_markup)
-            return await process_join_user(bot, gid, m.from_user, reply)
+            render_url = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+            if render_url and render_url.startswith("http"):
+                from aiogram.types import WebAppInfo
+                # В личке бота открываем WebApp для моментальной фиксации IP
+                kb_webapp = InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(text="🎯 Подтвердить участие", web_app=WebAppInfo(url=f"{render_url}/webapp?gid={gid}"))
+                ]])
+                return await m.answer(
+                    f"🎁 <b>Участие в розыгрыше #{gid}</b>\n\n"
+                    f"Нажмите кнопку ниже, чтобы подтвердить участие и зарегистрироваться:",
+                    reply_markup=kb_webapp
+                )
+            else:
+                async def reply(msg: str, kb_markup):
+                    await m.answer(msg, reply_markup=kb_markup)
+                return await process_join_user(bot, gid, m.from_user, reply)
         except Exception as e:
             log.warning("Ошибка обработки участия по ссылке: %s", e)
     await state.clear()
