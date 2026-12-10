@@ -110,49 +110,38 @@ CREATE TABLE IF NOT EXISTS participants (
 """)
 db.commit()
 
-# Миграция для старых БД: добавляем max_participants и channel_id если их нет
-try:
-    db.execute("ALTER TABLE giveaways ADD COLUMN max_participants INTEGER")
-    db.commit()
-except Exception:
-    pass
+# Безопасные миграции старых БД.
+# Проверяем PRAGMA table_info вместо "ALTER ...; except: pass":
+# так мы гарантированно добавляем отсутствующие столбцы, включая sub_targets_json.
+def ensure_column(table: str, column: str, definition: str) -> None:
+    allowed = {
+        "giveaways": {
+            "max_participants", "channel_id", "extra_channels",
+            "sub_targets_json", "post_messages", "created_by",
+        },
+        "participants": {"ip_address", "device_id"},
+    }
+    if table not in allowed or column not in allowed[table]:
+        raise ValueError(f"Недопустимая миграция: {table}.{column}")
 
-try:
-    db.execute("ALTER TABLE giveaways ADD COLUMN channel_id TEXT DEFAULT ''")
-    db.commit()
-except Exception:
-    pass
-
-try:
-    db.execute("ALTER TABLE participants ADD COLUMN ip_address TEXT")
-    db.commit()
-except Exception:
-    pass
-
-try:
-    db.execute("ALTER TABLE participants ADD COLUMN device_id TEXT")
-    db.commit()
-except Exception:
-    pass
-
-try:
-    db.execute("ALTER TABLE giveaways ADD COLUMN extra_channels TEXT")
-    db.commit()
-except Exception:
-    pass
-
-    # Миграция: поле sub_targets_json для целей по приросту подписчиков
-    try:
-        db.execute("ALTER TABLE giveaways ADD COLUMN sub_targets_json TEXT DEFAULT ''")
+    existing = {
+        row["name"]
+        for row in db.execute(f"PRAGMA table_info({table})").fetchall()
+    }
+    if column not in existing:
+        db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
         db.commit()
-    except Exception:
-        pass
+        log.info("Миграция SQLite: добавлен столбец %s.%s", table, column)
 
-try:
-    db.execute("ALTER TABLE giveaways ADD COLUMN post_messages TEXT DEFAULT ''")
-    db.commit()
-except Exception:
-    pass
+
+ensure_column("giveaways", "max_participants", "INTEGER")
+ensure_column("giveaways", "channel_id", "TEXT NOT NULL DEFAULT ''")
+ensure_column("giveaways", "created_by", "INTEGER")
+ensure_column("giveaways", "extra_channels", "TEXT DEFAULT ''")
+ensure_column("giveaways", "sub_targets_json", "TEXT DEFAULT ''")
+ensure_column("giveaways", "post_messages", "TEXT DEFAULT ''")
+ensure_column("participants", "ip_address", "TEXT")
+ensure_column("participants", "device_id", "TEXT")
 
 
 def now_ts() -> int:
@@ -1343,12 +1332,22 @@ async def confirm_ok(cb: CallbackQuery, state: FSMContext, bot: Bot):
         st_data[ch] = {"target_gain": target, "base_count": None, "reached": False}
     st_json = json.dumps(st_data) if st_data else ""
     
-    cur = db.execute(
-        "INSERT INTO giveaways (channel_id,kind,text,photo,button,winners_cnt,max_participants,post_at,end_at,status,created_by,extra_channels,sub_targets_json) "
-        "VALUES (?,?,?,?,?,?,?,?,?, 'scheduled', ?, ?, ?)",
-        (d["channel_id"], d["kind"], d["text"], d["photo"], d["button"], d["winners"], d.get("max_participants"), d["post_at"], d["end_at"],
-         cb.from_user.id, d.get("extra_channels", ""), st_json))
-    db.commit()
+    try:
+        cur = db.execute(
+            "INSERT INTO giveaways (channel_id,kind,text,photo,button,winners_cnt,max_participants,post_at,end_at,status,created_by,extra_channels,sub_targets_json) "
+            "VALUES (?,?,?,?,?,?,?,?,?, 'scheduled', ?, ?, ?)",
+            (d["channel_id"], d["kind"], d["text"], d["photo"], d["button"], d["winners"], d.get("max_participants"), d["post_at"], d["end_at"],
+             cb.from_user.id, d.get("extra_channels", ""), st_json))
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        log.exception("Не удалось сохранить розыгрыш в SQLite")
+        await cb.message.answer(
+            "❗ Не удалось сохранить конкурс в базе данных. "
+            f"Ошибка: <code>{html.escape(str(e))}</code>"
+        )
+        return
+
     gid = cur.lastrowid
     if d["post_at"] <= now_ts() + 5:
         try:
