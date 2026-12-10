@@ -141,6 +141,13 @@ try:
 except Exception:
     pass
 
+    # Миграция: поле sub_targets_json для целей по приросту подписчиков
+    try:
+        db.execute("ALTER TABLE giveaways ADD COLUMN sub_targets_json TEXT DEFAULT ''")
+        db.commit()
+    except Exception:
+        pass
+
 try:
     db.execute("ALTER TABLE giveaways ADD COLUMN post_messages TEXT DEFAULT ''")
     db.commit()
@@ -231,8 +238,18 @@ def post_caption(ga) -> str:
         body += "\n\n⚡ <b>Быстрый розыгрыш:</b> побеждает первый, кто нажмёт кнопку!"
     else:
         body += f"\n\n🎁 Победителей: <b>{ga['winners_cnt']}</b>"
-        if ga["max_participants"]:
+        if ga.get("max_participants"):
             body += f"\n🎯 Лимит участников: <b>{ga['max_participants']}</b>"
+        sub_raw = ga.get("sub_targets_json") if isinstance(ga, dict) else (ga["sub_targets_json"] if "sub_targets_json" in ga.keys() else "")
+        if sub_raw:
+            try:
+                targets = json.loads(sub_raw) if isinstance(sub_raw, str) else sub_raw
+                for ch, info in targets.items():
+                    target_gain = info.get("target_gain")
+                    if target_gain:
+                        body += f"\n📈 Цель прироста для {html.escape(str(ch))}: <b>+{target_gain} подп.</b>"
+            except Exception:
+                pass
         body += f"\n⏰ Итоги: <b>{fmt_ts(ga['end_at'])}</b>"
     return body
 
@@ -283,6 +300,24 @@ async def publish(bot: Bot, gid: int):
 
     preview = dict(ga)
     preview["status"] = "active"
+
+    # Фиксируем начальное число подписчиков для каналов с целями прироста
+    sub_targets_val = ga.get("sub_targets_json") or ""
+    if sub_targets_val:
+        try:
+            targets_dict = json.loads(sub_targets_val) if isinstance(sub_targets_val, str) else sub_targets_val
+            for ch_key, info in targets_dict.items():
+                try:
+                    count = await bot.get_chat_member_count(ch_key)
+                    info["base_count"] = count
+                    log.info("Зафиксирован базовый счетчик подписчиков для %s в розыгрыше #%s: %s", ch_key, gid, count)
+                except Exception as ex:
+                    log.warning("Не удалось получить базовое число подписчиков для %s: %s", ch_key, ex)
+            sub_targets_val = json.dumps(targets_dict)
+            preview["sub_targets_json"] = sub_targets_val
+        except Exception as ex:
+            log.warning("Ошибка обработки sub_targets_json при публикации #%s: %s", gid, ex)
+
     published_msgs = {} # channel -> message_id
     primary_msg_id = None
 
@@ -304,8 +339,8 @@ async def publish(bot: Bot, gid: int):
         if not published_msgs:
             raise RuntimeError("Не удалось опубликовать пост ни в одном из каналов")
 
-        db.execute("UPDATE giveaways SET status='active', message_id=?, post_messages=? WHERE id=?",
-                   (primary_msg_id, json.dumps(published_msgs), gid))
+        db.execute("UPDATE giveaways SET status='active', message_id=?, post_messages=?, sub_targets_json=? WHERE id=?",
+                   (primary_msg_id, json.dumps(published_msgs), sub_targets_val, gid))
         db.commit()
     except Exception as e:
         db.execute("UPDATE giveaways SET status='scheduled' WHERE id=? AND status='publishing'", (gid,))
@@ -382,7 +417,7 @@ async def publish_results_post(bot: Bot, gid: int):
     is_owner_giveaway = False
     if ga.get("created_by") and ga["created_by"] == OWNER_ID:
         is_owner_giveaway = True
-    elif DEFAULT_CHANNEL_ID and str(main_channel).lower() == str(DEFAULT_CHANNEL_ID).lower():
+    elif DEFAULT_CHANNEL_ID and str(target_channel).lower() == str(DEFAULT_CHANNEL_ID).lower():
         is_owner_giveaway = True
 
     if ws:
@@ -541,6 +576,39 @@ async def scheduler(bot: Bot):
                 await finish_timed(bot, ga["id"])
             except Exception:
                 log.exception("Не удалось завершить розыгрыш #%s", ga["id"])
+
+        # Проверка достижения цели по приросту подписчиков
+        for ga in db.execute("SELECT id, sub_targets_json FROM giveaways WHERE status='active' AND sub_targets_json != ''").fetchall():
+            gid = ga["id"]
+            raw_st = ga["sub_targets_json"]
+            if not raw_st:
+                continue
+            try:
+                st = json.loads(raw_st)
+                all_reached = True
+                has_targets = False
+                for ch, info in st.items():
+                    tg = info.get("target_gain")
+                    base = info.get("base_count")
+                    if tg and base is not None:
+                        has_targets = True
+                        try:
+                            curr_cnt = await bot.get_chat_member_count(ch)
+                            if curr_cnt - base >= tg:
+                                info["reached"] = True
+                            else:
+                                all_reached = False
+                        except Exception as ex:
+                            log.warning("Не удалось проверить число подписчиков для %s в розыгрыше #%s: %s", ch, gid, ex)
+                            all_reached = False
+                if has_targets and all_reached:
+                    log.info("Цель по приросту подписчиков достигнута для розыгрыша #%s! Завершаем досрочно.", gid)
+                    try:
+                        await finish_timed(bot, gid)
+                    except Exception as e:
+                        log.exception("Ошибка досрочного завершения розыгрыша #%s по цели подписчиков: %s", gid, e)
+            except Exception as e:
+                log.warning("Ошибка проверки целей подписчиков для #%s: %s", gid, e)
         for ga in db.execute("SELECT id FROM giveaways WHERE status='results_pending'").fetchall():
             try:
                 if await publish_results_post(bot, ga["id"]):
@@ -723,6 +791,7 @@ class New(StatesGroup):
     text = State()
     button = State()
     winners = State()
+    sub_targets = State()
     max_participants = State()
     end_at = State()
     post_at = State()
@@ -1042,6 +1111,77 @@ async def set_winners(m: Message, state: FSMContext):
     if not m.text.isdigit() or not 1 <= int(m.text) <= 100:
         return await m.answer("Нужно число от 1 до 100.")
     await state.update_data(winners=int(m.text))
+    
+    # Инициализируем сбор целей по подписчикам
+    d = await state.get_data()
+    all_channels = []
+    if d.get("channel_id"):
+        all_channels.append(d["channel_id"])
+    if d.get("extra_channels"):
+        for ch in parse_channels(d["extra_channels"]):
+            if ch not in all_channels:
+                all_channels.append(ch)
+    
+    await state.update_data(sub_targets_channels=all_channels, sub_targets_idx=0, sub_targets_map={})
+    await ask_sub_target_step(m, state)
+
+
+async def ask_sub_target_step(m: Message, state: FSMContext):
+    d = await state.get_data()
+    chs = d.get("sub_targets_channels", [])
+    idx = d.get("sub_targets_idx", 0)
+    
+    if idx >= len(chs):
+        return await ask_max_participants(m, state)
+        
+    current_ch = chs[idx]
+    await state.set_state(New.sub_targets)
+    await m.answer(
+        f"📈 <b>Цель прироста подписчиков для {html.escape(str(current_ch))}</b>\n\n"
+        f"Сколько новых подписчиков должен принести розыгрыш на этот канал для автоматического подведения итогов?\n\n"
+        f"• Отправьте <b>число</b> (например, <code>50</code> или <code>100</code>)\n"
+        f"• Или нажмите кнопку, чтобы пропустить:",
+        reply_markup=kb(
+            [("➡️ Пропустить для этого канала", "subtarget:skip")],
+            [("⏩ Пропустить для всех каналов", "subtarget:skip_all")]
+        )
+    )
+
+
+@router.callback_query(New.sub_targets, F.data == "subtarget:skip")
+async def sub_target_skip(cb: CallbackQuery, state: FSMContext):
+    await cb.answer()
+    d = await state.get_data()
+    await state.update_data(sub_targets_idx=d.get("sub_targets_idx", 0) + 1)
+    await ask_sub_target_step(cb.message, state)
+
+
+@router.callback_query(New.sub_targets, F.data == "subtarget:skip_all")
+async def sub_target_skip_all(cb: CallbackQuery, state: FSMContext):
+    await cb.answer()
+    await ask_max_participants(cb.message, state)
+
+
+@router.message(New.sub_targets, F.text)
+async def sub_target_input(m: Message, state: FSMContext):
+    text = m.text.strip()
+    if not text.isdigit() or int(text) <= 0:
+        return await m.answer("Пожалуйста, отправьте положительное число (например, <code>50</code>) или нажмите кнопку «Пропустить».")
+    
+    gain = int(text)
+    d = await state.get_data()
+    chs = d.get("sub_targets_channels", [])
+    idx = d.get("sub_targets_idx", 0)
+    st_map = d.get("sub_targets_map", {})
+    
+    if idx < len(chs):
+        st_map[str(chs[idx])] = gain
+        
+    await state.update_data(sub_targets_map=st_map, sub_targets_idx=idx + 1)
+    await ask_sub_target_step(m, state)
+
+
+async def ask_max_participants(m: Message, state: FSMContext):
     await state.set_state(New.max_participants)
     await m.answer("🎯 <b>Как завершать конкурс?</b>\n\n"
                    "• <b>По количеству участников:</b> просто отправьте число сообщением (например, <code>20</code> или <code>50</code>). Как только наберётся столько человек — бот мгновенно определит победителей!\n\n"
@@ -1059,7 +1199,6 @@ async def no_limit(cb: CallbackQuery, state: FSMContext):
 @router.message(New.max_participants, F.text)
 async def set_max_participants(m: Message, state: FSMContext):
     text = m.text.strip()
-    # Дату окончания можно вводить сразу, без выбора лимита.
     direct_ts = parse_dt(text)
     if direct_ts is not None:
         if direct_ts <= now_ts():
@@ -1138,9 +1277,17 @@ async def set_post_at(m: Message, state: FSMContext):
 async def show_preview(m: Message, state: FSMContext):
     d = await state.get_data()
     await state.set_state(New.confirm)
+    
+    st_map = d.get("sub_targets_map", {})
+    st_data = {}
+    for ch, target in st_map.items():
+        st_data[ch] = {"target_gain": target, "base_count": None, "reached": False}
+    st_json = json.dumps(st_data) if st_data else ""
+    
     fake = {"id": 0, "kind": d["kind"], "text": d["text"], "winners_cnt": d["winners"],
             "max_participants": d.get("max_participants"),
-            "end_at": d["end_at"], "status": "active", "button": d["button"]}
+            "end_at": d["end_at"], "status": "active", "button": d["button"],
+            "sub_targets_json": st_json}
     cap = "👀 <b>Так будет выглядеть пост:</b>\n\n" + post_caption(fake)
     when = "сразу" if d["post_at"] <= now_ts() + 5 else fmt_ts(d["post_at"])
     kind_label = ("быстрый" if d["kind"] == "quick" else "обычный")
@@ -1150,6 +1297,10 @@ async def show_preview(m: Message, state: FSMContext):
     cap += f"\n— тип: {kind_label}\n— кнопка: «{html.escape(d['button'])}»"
     if d.get("max_participants"):
         cap += f"\n— лимит участников: {d['max_participants']}"
+    if st_map:
+        cap += "\n— цели прироста подписчиков:"
+        for ch, tg in st_map.items():
+            cap += f"\n  • {html.escape(str(ch))}: +{tg} подп."
     cap += f"\n— публикация: {when}"
     markup = kb([("✅ Опубликовать / запланировать", "ok")], [("❌ Отмена", "no")])
     if d["photo"]:
@@ -1169,11 +1320,18 @@ async def confirm_no(cb: CallbackQuery, state: FSMContext):
 async def confirm_ok(cb: CallbackQuery, state: FSMContext, bot: Bot):
     d = await state.get_data()
     await state.clear()
+    
+    st_map = d.get("sub_targets_map", {})
+    st_data = {}
+    for ch, target in st_map.items():
+        st_data[ch] = {"target_gain": target, "base_count": None, "reached": False}
+    st_json = json.dumps(st_data) if st_data else ""
+    
     cur = db.execute(
-        "INSERT INTO giveaways (channel_id,kind,text,photo,button,winners_cnt,max_participants,post_at,end_at,status,created_by,extra_channels) "
-        "VALUES (?,?,?,?,?,?,?,?,?, 'scheduled', ?, ?)",
+        "INSERT INTO giveaways (channel_id,kind,text,photo,button,winners_cnt,max_participants,post_at,end_at,status,created_by,extra_channels,sub_targets_json) "
+        "VALUES (?,?,?,?,?,?,?,?,?, 'scheduled', ?, ?, ?)",
         (d["channel_id"], d["kind"], d["text"], d["photo"], d["button"], d["winners"], d.get("max_participants"), d["post_at"], d["end_at"],
-         cb.from_user.id, d.get("extra_channels", "")))
+         cb.from_user.id, d.get("extra_channels", ""), st_json))
     db.commit()
     gid = cur.lastrowid
     await cb.answer()
@@ -1188,7 +1346,6 @@ async def confirm_ok(cb: CallbackQuery, state: FSMContext, bot: Bot):
                                     "Проверьте, что бот — администратор канала с правом публикации.")
     else:
         await cb.message.answer(f"📅 Розыгрыш #{gid} запланирован на {fmt_ts(d['post_at'])}.")
-
 
 
 
