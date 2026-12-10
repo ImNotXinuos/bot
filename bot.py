@@ -245,11 +245,14 @@ def post_caption(ga) -> str:
             try:
                 targets = json.loads(sub_raw) if isinstance(sub_raw, str) else sub_raw
                 for ch, info in targets.items():
-                    target_gain = info.get("target_gain")
-                    if target_gain:
-                        body += f"\n📈 Цель прироста для {html.escape(str(ch))}: <b>{target_gain} подп.</b>"
+                    target_count = info.get("target_count")
+                    # Поддержка старых розыгрышей, созданных до смены формата.
+                    if target_count is None and info.get("target_gain") is not None and info.get("base_count") is not None:
+                        target_count = int(info["base_count"]) + int(info["target_gain"])
+                    if target_count:
+                        body += f"\n👥 Для подведения итогов необходимо подписчиков в {html.escape(str(ch))}: <b>{target_count}</b>"
             except Exception:
-                pass
+                log.exception("Не удалось сформировать подпись порога подписчиков для розыгрыша")
         if ga.get("end_at"):
             body += f"\n⏰ Итоги: <b>{fmt_ts(ga['end_at'])}</b>"
     return body
@@ -300,22 +303,9 @@ async def publish(bot: Bot, gid: int):
     preview = dict(ga)
     preview["status"] = "active"
 
-    # Фиксируем начальное число подписчиков для каналов с целями прироста
+    # Порог подписчиков абсолютный: итоги публикуются, когда текущее
+    # количество подписчиков в каждом указанном канале достигнет target_count.
     sub_targets_val = ga.get("sub_targets_json") or ""
-    if sub_targets_val:
-        try:
-            targets_dict = json.loads(sub_targets_val) if isinstance(sub_targets_val, str) else sub_targets_val
-            for ch_key, info in targets_dict.items():
-                try:
-                    count = await asyncio.wait_for(bot.get_chat_member_count(ch_key), timeout=10)
-                    info["base_count"] = count
-                    log.info("Зафиксирован базовый счетчик подписчиков для %s в розыгрыше #%s: %s", ch_key, gid, count)
-                except Exception as ex:
-                    log.warning("Не удалось получить базовое число подписчиков для %s: %s", ch_key, ex)
-            sub_targets_val = json.dumps(targets_dict)
-            preview["sub_targets_json"] = sub_targets_val
-        except Exception as ex:
-            log.warning("Ошибка обработки sub_targets_json при публикации #%s: %s", gid, ex)
 
     published_msgs = {} # channel -> message_id
     primary_msg_id = None
@@ -580,7 +570,7 @@ async def scheduler(bot: Bot):
             except Exception:
                 log.exception("Не удалось завершить розыгрыш #%s", ga["id"])
 
-        # Проверка достижения цели по приросту подписчиков
+        # Проверка абсолютного порога подписчиков для автоматической публикации итогов.
         for ga in db.execute("SELECT id, sub_targets_json FROM giveaways WHERE status='active' AND sub_targets_json != ''").fetchall():
             gid = ga["id"]
             raw_st = ga["sub_targets_json"]
@@ -591,13 +581,15 @@ async def scheduler(bot: Bot):
                 all_reached = True
                 has_targets = False
                 for ch, info in st.items():
-                    tg = info.get("target_gain")
-                    base = info.get("base_count")
-                    if tg and base is not None:
+                    target_count = info.get("target_count")
+                    # Старые активные конкурсы: преобразуем старый прирост в абсолютный порог.
+                    if target_count is None and info.get("target_gain") is not None and info.get("base_count") is not None:
+                        target_count = int(info["base_count"]) + int(info["target_gain"])
+                    if target_count is not None and int(target_count) > 0:
                         has_targets = True
                         try:
-                            curr_cnt = await bot.get_chat_member_count(ch)
-                            if curr_cnt - base >= tg:
+                            curr_cnt = await asyncio.wait_for(bot.get_chat_member_count(ch), timeout=10)
+                            if curr_cnt >= int(target_count):
                                 info["reached"] = True
                             else:
                                 all_reached = False
@@ -605,13 +597,13 @@ async def scheduler(bot: Bot):
                             log.warning("Не удалось проверить число подписчиков для %s в розыгрыше #%s: %s", ch, gid, ex)
                             all_reached = False
                 if has_targets and all_reached:
-                    log.info("Цель по приросту подписчиков достигнута для розыгрыша #%s! Завершаем досрочно.", gid)
+                    log.info("Порог подписчиков достигнут для розыгрыша #%s! Автоматически публикуем итоги.", gid)
                     try:
                         await finish_timed(bot, gid)
                     except Exception as e:
-                        log.exception("Ошибка досрочного завершения розыгрыша #%s по цели подписчиков: %s", gid, e)
+                        log.exception("Ошибка автоматического завершения розыгрыша #%s по порогу подписчиков: %s", gid, e)
             except Exception as e:
-                log.warning("Ошибка проверки целей подписчиков для #%s: %s", gid, e)
+                log.warning("Ошибка проверки порога подписчиков для #%s: %s", gid, e)
         for ga in db.execute("SELECT id FROM giveaways WHERE status='results_pending'").fetchall():
             try:
                 if await publish_results_post(bot, ga["id"]):
@@ -1140,9 +1132,9 @@ async def ask_sub_target_step(m: Message, state: FSMContext):
     current_ch = chs[idx]
     await state.set_state(New.sub_targets)
     await m.answer(
-        f"📈 <b>Цель прироста подписчиков для {html.escape(str(current_ch))}</b>\n\n"
-        f"Сколько новых подписчиков должен принести розыгрыш на этот канал для автоматического подведения итогов?\n\n"
-        f"• Отправьте <b>число</b> (например, <code>50</code> или <code>100</code>)\n"
+        f"👥 <b>Необходимое количество подписчиков для итогов в {html.escape(str(current_ch))}</b>\n\n"
+        f"При достижении какого общего количества подписчиков в этом канале бот должен автоматически выбрать победителей и опубликовать итоги?\n\n"
+        f"• Отправьте <b>общее количество подписчиков</b> (например, <code>1000</code> или <code>5000</code>)\n"
         f"• Или нажмите кнопку, чтобы пропустить:",
         reply_markup=kb(
             [("➡️ Пропустить для этого канала", "subtarget:skip")],
@@ -1284,7 +1276,7 @@ async def show_preview(m: Message, state: FSMContext):
     st_map = d.get("sub_targets_map", {})
     st_data = {}
     for ch, target in st_map.items():
-        st_data[ch] = {"target_gain": target, "base_count": None, "reached": False}
+        st_data[ch] = {"target_count": target, "reached": False}
     st_json = json.dumps(st_data) if st_data else ""
     
     fake = {"id": 0, "kind": d["kind"], "text": d["text"], "winners_cnt": d["winners"],
@@ -1301,9 +1293,9 @@ async def show_preview(m: Message, state: FSMContext):
     if d.get("max_participants"):
         cap += f"\n— лимит участников: {d['max_participants']}"
     if st_map:
-        cap += "\n— цели прироста подписчиков:"
-        for ch, tg in st_map.items():
-            cap += f"\n  • {html.escape(str(ch))}:  {tg} подп."
+        cap += "\n— необходимое количество подписчиков для итогов:"
+        for ch, target_count in st_map.items():
+            cap += f"\n  • {html.escape(str(ch))}:  {target_count} подписчиков"
     cap += f"\n— публикация: {when}"
     markup = kb([("✅ Опубликовать / запланировать", "ok")], [("❌ Отмена", "no")])
     if d["photo"]:
@@ -1329,7 +1321,7 @@ async def confirm_ok(cb: CallbackQuery, state: FSMContext, bot: Bot):
     st_map = d.get("sub_targets_map", {})
     st_data = {}
     for ch, target in st_map.items():
-        st_data[ch] = {"target_gain": target, "base_count": None, "reached": False}
+        st_data[ch] = {"target_count": target, "reached": False}
     st_json = json.dumps(st_data) if st_data else ""
     
     try:
