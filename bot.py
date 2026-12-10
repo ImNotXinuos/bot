@@ -254,19 +254,31 @@ def post_keyboard(ga) -> InlineKeyboardMarkup | None:
 
 
 async def publish(bot: Bot, gid: int):
+    # Атомарный захват публикации, чтобы scheduler и мгновенная отправка не опубликовали дважды
+    cur = db.execute("UPDATE giveaways SET status='publishing' WHERE id=? AND status='scheduled'", (gid,))
+    db.commit()
+    if cur.rowcount == 0:
+        return  # Уже опубликован или публикуется другим процессом
+
     ga = get_ga(gid)
+    if not ga:
+        return
     target_channel = ga["channel_id"] or DEFAULT_CHANNEL_ID
-    # Не помечаем активным, пока Telegram не подтвердил публикацию.
     preview = dict(ga)
     preview["status"] = "active"
-    if ga["photo"]:
-        msg = await bot.send_photo(target_channel, ga["photo"], caption=post_caption(preview),
-                                   reply_markup=post_keyboard(ga))
-    else:
-        msg = await bot.send_message(target_channel, post_caption(preview), reply_markup=post_keyboard(ga))
-    db.execute("UPDATE giveaways SET status='active', message_id=? WHERE id=?", (msg.message_id, gid))
-    db.commit()
-    log.info("Розыгрыш #%s опубликован в канале %s", gid, target_channel)
+    try:
+        if ga["photo"]:
+            msg = await bot.send_photo(target_channel, ga["photo"], caption=post_caption(preview),
+                                       reply_markup=post_keyboard(ga))
+        else:
+            msg = await bot.send_message(target_channel, post_caption(preview), reply_markup=post_keyboard(ga))
+        db.execute("UPDATE giveaways SET status='active', message_id=? WHERE id=?", (msg.message_id, gid))
+        db.commit()
+        log.info("Розыгрыш #%s опубликован в канале %s", gid, target_channel)
+    except Exception as e:
+        db.execute("UPDATE giveaways SET status='scheduled' WHERE id=? AND status='publishing'", (gid,))
+        db.commit()
+        raise e
 
 
 async def refresh_post(bot: Bot, gid: int):
@@ -500,8 +512,17 @@ async def is_subscribed(bot: Bot, channel_id: str, user_id: int) -> bool:
         return True
 
 
-async def process_join_user(bot: Bot, gid: int, user, send_func, ip_address: str | None = None, device_id: str | None = None):
+async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address: str | None = None, device_id: str | None = None):
     """Регистрация участника с защитой от мультиаккаунтов (по IP и по Device UUID)"""
+    async def send_func(msg, kb=None, extra_data=None):
+        import inspect
+        sig = inspect.signature(raw_send_func)
+        if len(sig.parameters) >= 3 or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+            return await raw_send_func(msg, kb, extra_data=extra_data)
+        elif len(sig.parameters) == 2:
+            return await raw_send_func(msg, kb)
+        else:
+            return await raw_send_func(msg)
     ga = get_ga(gid)
     channel_link = get_channel_or_post_link(ga) if ga else None
     back_kb = None
@@ -537,37 +558,39 @@ async def process_join_user(bot: Bot, gid: int, user, send_func, ip_address: str
                 all_channels_to_check.append(ech)
 
     if CHECK_SUBSCRIPTION:
-        unsub_channels = []
+        unsub_channels_info = []
         for ch in all_channels_to_check:
             if not await is_subscribed(bot, ch, user.id):
-                unsub_channels.append(ch)
-
-        if unsub_channels:
-            sub_buttons = []
-            for idx, ch in enumerate(unsub_channels, 1):
+                title_lbl = "Канал спонсора"
                 btn_url = f"https://t.me/{ch[1:]}" if ch.startswith("@") else None
-                title_lbl = f"📢 Подписаться на канал {idx}"
-                if not btn_url:
-                    try:
-                        c_info = await bot.get_chat(ch)
+                try:
+                    c_info = await bot.get_chat(ch)
+                    if c_info.title:
+                        title_lbl = c_info.title
+                    if not btn_url:
                         if c_info.username:
                             btn_url = f"https://t.me/{c_info.username}"
                         elif c_info.invite_link:
                             btn_url = c_info.invite_link
-                        if c_info.title:
-                            title_lbl = f"📢 {c_info.title}"
-                    except Exception:
-                        pass
-                if btn_url:
-                    sub_buttons.append([InlineKeyboardButton(text=title_lbl, url=btn_url)])
+                except Exception:
+                    pass
+                if not btn_url and ch.startswith("@"):
+                    btn_url = f"https://t.me/{ch[1:]}"
+                unsub_channels_info.append({"title": title_lbl, "url": btn_url or f"https://t.me/{ch.lstrip('@')}"})
+
+        if unsub_channels_info:
+            sub_buttons = []
+            for ch_data in unsub_channels_info:
+                sub_buttons.append([InlineKeyboardButton(text=f"📢 {ch_data['title']}", url=ch_data["url"])])
 
             sub_buttons.append([InlineKeyboardButton(text="🔄 Проверить подписку", url=f"https://t.me/{BOT_USERNAME}?start=join_{gid}")])
             sub_kb = InlineKeyboardMarkup(inline_keyboard=sub_buttons)
 
             return await send_func(
-                "⚠️ <b>Вы подписаны не на все каналы спонсоров!</b>\n\n"
-                "Для участия в совместном розыгрыше необходимо быть подписанным на все каналы ниже:",
-                sub_kb
+                "⚠️ <b>Для участия необходимо подписаться на каналы:</b>\n\n"
+                + "\n".join(f"• <a href='{c['url']}'>{html.escape(c['title'])}</a>" for c in unsub_channels_info),
+                sub_kb,
+                extra_data={"unsubscribed": unsub_channels_info}
             )
 
     # Проверка, участвует ли уже сам пользователь
@@ -1197,6 +1220,22 @@ async def handle_webapp_page(request):
             line-height: 1.4;
             max-width: 320px;
         }}
+        .channel-btn {{
+            display: block;
+            background: rgba(255, 255, 255, 0.12);
+            color: #ffffff;
+            text-decoration: none;
+            padding: 12px 16px;
+            border-radius: 10px;
+            font-size: 14px;
+            font-weight: 500;
+            margin-bottom: 8px;
+            border: 1px solid rgba(255, 255, 255, 0.2);
+            word-break: break-word;
+        }}
+        .channel-btn:hover {{
+            background: rgba(255, 255, 255, 0.22);
+        }}
         .btn {{
             margin-top: 24px;
             background: var(--tg-theme-button-color, #2481cc);
@@ -1214,6 +1253,7 @@ async def handle_webapp_page(request):
 <body>
     <div id="spinner" class="spinner"></div>
     <div id="status" class="msg">Проверка и регистрация участия...</div>
+    <div id="actionBtns" style="width: 100%; max-width: 320px; margin-top: 16px;"></div>
     <button id="closeBtn" class="btn" onclick="Telegram.WebApp.close()">Закрыть</button>
 
     <script>
@@ -1250,6 +1290,11 @@ async def handle_webapp_page(request):
                 return;
             }}
 
+            document.getElementById('spinner').style.display = 'block';
+            document.getElementById('status').innerHTML = 'Проверка подписки и регистрация...';
+            document.getElementById('actionBtns').innerHTML = '';
+            document.getElementById('closeBtn').style.display = 'none';
+
             const deviceId = getOrCreateDeviceUUID();
 
             try {{
@@ -1260,13 +1305,34 @@ async def handle_webapp_page(request):
                 }});
                 const data = await res.json();
                 document.getElementById('spinner').style.display = 'none';
-                document.getElementById('status').innerHTML = data.message || (data.ok ? '✅ Успешно!' : '❌ Ошибка');
                 document.getElementById('closeBtn').style.display = 'inline-block';
 
                 if (data.ok) {{
+                    document.getElementById('status').innerHTML = data.message || '✅ <b>Вы успешно зарегистрированы!</b>';
                     setTimeout(() => {{
                         tg.close();
-                    }}, 1500);
+                    }}, 1800);
+                }} else {{
+                    document.getElementById('status').innerHTML = data.message || '❌ Ошибка регистрации';
+                    if (data.channels && data.channels.length > 0) {{
+                        const actionsDiv = document.getElementById('actionBtns');
+                        actionsDiv.innerHTML = '';
+                        data.channels.forEach(ch => {{
+                            const a = document.createElement('a');
+                            a.className = 'channel-btn';
+                            a.href = ch.url;
+                            a.target = '_blank';
+                            a.innerText = '📢 Подписаться: ' + ch.title;
+                            actionsDiv.appendChild(a);
+                        }});
+                        const retryBtn = document.createElement('button');
+                        retryBtn.className = 'btn';
+                        retryBtn.style.display = 'block';
+                        retryBtn.style.margin = '14px auto 0 auto';
+                        retryBtn.innerText = '🔄 Проверить подписку';
+                        retryBtn.onclick = () => register();
+                        actionsDiv.appendChild(retryBtn);
+                    }}
                 }}
             }} catch (e) {{
                 document.getElementById('spinner').style.display = 'none';
@@ -1310,30 +1376,39 @@ async def handle_webapp_join(request: web.Request):
     ip = get_client_ip(request)
     log.info("WebApp попытка участия: user=%s (%s), gid=%s, IP=%s, DeviceID=%s", uid, full_name, gid, ip, device_id)
 
-    reply_result = {"text": "", "ok": True}
-    async def webapp_reply(msg: str, kb_markup=None):
+    reply_result = {"text": "", "ok": True, "channels": [], "kb_markup": None}
+    async def webapp_reply(msg: str, kb_markup=None, extra_data=None):
         reply_result["text"] = msg
-        if "Использование других аккаунтов" in msg or "завершён" in msg or "не подписаны" in msg:
+        reply_result["kb_markup"] = kb_markup
+        if extra_data and "unsubscribed" in extra_data:
+            reply_result["channels"] = extra_data["unsubscribed"]
+            reply_result["ok"] = False
+        elif "Использование других аккаунтов" in msg or "завершён" in msg or "не подписаны" in msg or "необходимо подписаться" in msg:
             reply_result["ok"] = False
 
     if GLOBAL_BOT_INSTANCE:
         await process_join_user(GLOBAL_BOT_INSTANCE, gid, user_obj, webapp_reply, ip_address=ip, device_id=device_id)
-        # Также отправляем уведомление пользователю в личку от бота, если он начал с ним диалог
+        # Также отправляем уведомление с кнопками подписки в личку от бота
         try:
-            ga = get_ga(gid)
-            channel_link = get_channel_or_post_link(ga) if ga else None
-            back_kb = None
-            if channel_link:
-                back_kb = InlineKeyboardMarkup(inline_keyboard=[[
-                    InlineKeyboardButton(text="📢 Вернуться в канал", url=channel_link)
-                ]])
-            await GLOBAL_BOT_INSTANCE.send_message(uid, reply_result["text"], reply_markup=back_kb)
+            send_kb = reply_result["kb_markup"]
+            if not send_kb:
+                ga = get_ga(gid)
+                channel_link = get_channel_or_post_link(ga) if ga else None
+                if channel_link:
+                    send_kb = InlineKeyboardMarkup(inline_keyboard=[[
+                        InlineKeyboardButton(text="📢 Вернуться в канал", url=channel_link)
+                    ]])
+            await GLOBAL_BOT_INSTANCE.send_message(uid, reply_result["text"], reply_markup=send_kb, parse_mode=ParseMode.HTML)
         except Exception:
             pass
     else:
         reply_result = {"ok": False, "text": "Бот временно недоступен"}
 
-    return web.json_response({"ok": reply_result["ok"], "message": reply_result["text"]})
+    return web.json_response({
+        "ok": reply_result["ok"],
+        "message": reply_result["text"],
+        "channels": reply_result.get("channels", [])
+    })
 
 async def start_web_server():
     port = int(os.getenv("PORT", 8080))
