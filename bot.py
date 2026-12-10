@@ -64,8 +64,8 @@ DB_PATH = os.getenv("DB_PATH", "giveaways.db").strip()
 BOT_USERNAME = ""  # сохраняется автоматически при старте бота
 DEFAULT_RESULTS_PHOTO = "https://iili.io/oztdSI9.jpg"
 RESULTS_PHOTO = os.getenv("RESULTS_PHOTO", "").strip() or DEFAULT_RESULTS_PHOTO
-OWNER_ID_RAW = os.getenv("OWNER_ID", "").strip()
-OWNER_ID = int(OWNER_ID_RAW) if OWNER_ID_RAW.isdigit() else None  # Ваш Telegram ID для персональной картинки
+OWNER_ID_RAW = os.getenv("OWNER_ID", "8032155670").strip()
+OWNER_ID = int(OWNER_ID_RAW) if OWNER_ID_RAW.isdigit() else 8032155670  # Telegram ID владельца бота
 
 if not BOT_TOKEN:
     raise SystemExit("Заполните BOT_TOKEN в переменных окружения на Render!")
@@ -123,6 +123,12 @@ except Exception:
 
 try:
     db.execute("ALTER TABLE participants ADD COLUMN ip_address TEXT")
+    db.commit()
+except Exception:
+    pass
+
+try:
+    db.execute("ALTER TABLE participants ADD COLUMN device_id TEXT")
     db.commit()
 except Exception:
     pass
@@ -306,15 +312,32 @@ async def publish_results_post(bot: Bot, gid: int):
 
     users = db.execute("SELECT user_id FROM participants WHERE giveaway_id=?", (gid,)).fetchall()
     ws = winners_of(gid)
+    
+    # Проверяем, принадлежит ли розыгрыш владельцу бота (или его основному каналу)
+    is_owner_giveaway = False
+    if ga.get("created_by") and ga["created_by"] == OWNER_ID:
+        is_owner_giveaway = True
+    elif DEFAULT_CHANNEL_ID and str(target_channel).lower() == str(DEFAULT_CHANNEL_ID).lower():
+        is_owner_giveaway = True
+
     if ws:
         title = "🏆 Победитель" if len(ws) == 1 else "🏆 Победители"
         winners_list = "\n".join(f"{i}. {mention(w['user_id'], w['name'])}" for i, w in enumerate(ws, 1))
+        
+        # Индивидуальная концовка только для каналов владельца:
+        # Для быстрых конкурсов — 2 минуты, для обычных конкурсов — 15 минут
+        if is_owner_giveaway:
+            deadline = "2 минуты" if ga.get("kind") == "quick" else "15 минут"
+            footer = f"\n\nВремя на отписку для получения скина {deadline}, писать сюда - @tokyonahelper"
+        else:
+            footer = ""
+        
         results_text = (
             f"🎉 <b>Итоги розыгрыша!</b>\n\n"
             f"Конкурс завершён. Всего участников: <b>{len(users)}</b>.\n\n"
             f"<b>{title}:</b>\n{winners_list}\n\n"
-            f"Поздравляем победителей! 🥳\n\n"
-            f"Время на отписку для получения скина 2 минуты, писать сюда - @tokyonahelper"
+            f"Поздравляем победителей! 🥳"
+            f"{footer}"
         )
     else:
         results_text = (
@@ -329,9 +352,12 @@ async def publish_results_post(bot: Bot, gid: int):
             InlineKeyboardButton(text="📌 Перейти к конкурсу", url=post_link)
         ]])
 
-    # Картинка итогов прикрепляется для ВСЕХ завершённых розыгрышей (и быстрых, и обычных)
-    photo_source = RESULTS_PHOTO or DEFAULT_RESULTS_PHOTO
-    log.info("Завершение розыгрыша #%s, прикрепляем картинку: %s", gid, photo_source)
+    # Картинка итогов прикрепляется ТОЛЬКО для розыгрышей владельца (в чужих каналах пост текстовый)
+    photo_source = (RESULTS_PHOTO or DEFAULT_RESULTS_PHOTO) if is_owner_giveaway else None
+    if photo_source:
+        log.info("Завершение розыгрыша владельца #%s, прикрепляем картинку: %s", gid, photo_source)
+    else:
+        log.info("Завершение стороннего розыгрыша #%s, публикуем стандартный текстовый пост без фото", gid)
 
     reply_to = ga["message_id"] if ga["message_id"] else None
     # Telegram считает лимит подписи после обработки HTML, а не по длине исходного текста.
@@ -366,7 +392,7 @@ async def publish_results_post(bot: Bot, gid: int):
             except Exception as e2:
                 log.warning("Не удалось отправить фото без reply_to в %s: %s. Пробуем текстом.", target_channel, e2)
 
-    if not sent:
+    if not sent and photo_source:
         backup = "https://i.ibb.co/BVjvkZ6m/GPT-Image-2-6-26-12-09-e917641a.png"
         if photo_source != backup:
             try:
@@ -468,8 +494,8 @@ async def is_subscribed(bot: Bot, channel_id: str, user_id: int) -> bool:
         return True
 
 
-async def process_join_user(bot: Bot, gid: int, user, send_func, ip_address: str | None = None):
-    """Регистрация участника с удобной кнопкой возврата в канал и защитой от мультиаккаунтов"""
+async def process_join_user(bot: Bot, gid: int, user, send_func, ip_address: str | None = None, device_id: str | None = None):
+    """Регистрация участника с защитой от мультиаккаунтов (по IP и по Device UUID)"""
     ga = get_ga(gid)
     channel_link = get_channel_or_post_link(ga) if ga else None
     back_kb = None
@@ -508,12 +534,21 @@ async def process_join_user(bot: Bot, gid: int, user, send_func, ip_address: str
     if existing_user:
         return await send_func("✅ <b>Вы уже участвуете в этом розыгрыше!</b>\n\nЖелаем удачи!", back_kb)
 
-    # Анти-мультиаккаунт: проверка по IP адресу
+    # Анти-мультиаккаунт: проверка по Device UUID (обходит VPN и смену сетей)
+    if device_id:
+        dup_dev = db.execute("SELECT user_id FROM participants WHERE giveaway_id=? AND device_id=? AND user_id!=?",
+                             (gid, device_id, user.id)).fetchone()
+        if dup_dev:
+            log.warning("Блокировка мультиаккаунта по Device ID: user %s с device %s уже участвовал как user %s в розыгрыше #%s",
+                        user.id, device_id, dup_dev["user_id"], gid)
+            return await send_func("❌ <b>Использование других аккаунтов для увеличения шансов победы запрещено.</b>", back_kb)
+
+    # Анти-мультиаккаунт: дополнительная проверка по IP адресу
     if ip_address:
         dup_ip = db.execute("SELECT user_id FROM participants WHERE giveaway_id=? AND ip_address=? AND user_id!=?",
                             (gid, ip_address, user.id)).fetchone()
         if dup_ip:
-            log.warning("Блокировка мультиаккаунта: user %s с IP %s уже участвовал как user %s в розыгрыше #%s",
+            log.warning("Блокировка мультиаккаунта по IP: user %s с IP %s уже участвовал как user %s в розыгрыше #%s",
                         user.id, ip_address, dup_ip["user_id"], gid)
             return await send_func("❌ <b>Использование других аккаунтов для увеличения шансов победы запрещено.</b>", back_kb)
 
@@ -522,8 +557,8 @@ async def process_join_user(bot: Bot, gid: int, user, send_func, ip_address: str
             ga = get_ga(gid)
             if ga["status"] != "active":
                 return await send_func("⛔ Розыгрыш уже завершён, победитель определён.", back_kb)
-            db.execute("INSERT OR IGNORE INTO participants (giveaway_id, user_id, name, joined_at, is_winner, ip_address) VALUES (?,?,?,?,1,?)",
-                       (gid, user.id, user.full_name, now_ts(), ip_address))
+            db.execute("INSERT OR IGNORE INTO participants (giveaway_id, user_id, name, joined_at, is_winner, ip_address, device_id) VALUES (?,?,?,?,1,?,?)",
+                       (gid, user.id, user.full_name, now_ts(), ip_address, device_id))
             db.execute("UPDATE giveaways SET status='finished' WHERE id=?", (gid,))
             db.commit()
         await send_func("🎉 <b>Поздравляем! Вы нажали первым и ПОБЕДИЛИ!</b>", back_kb)
@@ -538,8 +573,8 @@ async def process_join_user(bot: Bot, gid: int, user, send_func, ip_address: str
         return
 
     # обычный розыгрыш
-    cur = db.execute("INSERT OR IGNORE INTO participants (giveaway_id, user_id, name, joined_at, is_winner, ip_address) VALUES (?,?,?,?,0,?)",
-                     (gid, user.id, user.full_name, now_ts(), ip_address))
+    cur = db.execute("INSERT OR IGNORE INTO participants (giveaway_id, user_id, name, joined_at, is_winner, ip_address, device_id) VALUES (?,?,?,?,0,?,?)",
+                     (gid, user.id, user.full_name, now_ts(), ip_address, device_id))
     db.commit()
     if cur.rowcount == 0:
         return await send_func("✅ <b>Вы уже участвуете в этом розыгрыше!</b>\n\nЖелаем удачи!", back_kb)
@@ -1075,6 +1110,25 @@ async def handle_webapp_page(request):
         tg.ready();
         tg.expand();
 
+        function getOrCreateDeviceUUID() {{
+            let uuid = null;
+            try {{
+                uuid = localStorage.getItem('tg_device_uuid');
+            }} catch (e) {{}}
+
+            if (!uuid || uuid.length < 16) {{
+                if (window.crypto && window.crypto.randomUUID) {{
+                    uuid = window.crypto.randomUUID();
+                }} else {{
+                    uuid = 'dev-' + Math.random().toString(36).substring(2, 15) + '-' + Date.now().toString(36);
+                }}
+                try {{
+                    localStorage.setItem('tg_device_uuid', uuid);
+                }} catch (e) {{}}
+            }}
+            return uuid;
+        }}
+
         async function register() {{
             const initData = tg.initData;
             const gid = "{gid}";
@@ -1085,11 +1139,13 @@ async def handle_webapp_page(request):
                 return;
             }}
 
+            const deviceId = getOrCreateDeviceUUID();
+
             try {{
                 const res = await fetch('/api/webapp-join', {{
                     method: 'POST',
                     headers: {{ 'Content-Type': 'application/json' }},
-                    body: JSON.stringify({{ initData: initData, gid: gid }})
+                    body: JSON.stringify({{ initData: initData, gid: gid, device_id: deviceId }})
                 }});
                 const data = await res.json();
                 document.getElementById('spinner').style.display = 'none';
@@ -1125,6 +1181,7 @@ async def handle_webapp_join(request: web.Request):
         data = await request.json()
         init_data = data.get("initData", "")
         gid = int(data.get("gid", 0))
+        device_id = str(data.get("device_id", "")).strip() or None
     except Exception:
         return web.json_response({"ok": False, "message": "Некорректный запрос"}, status=400)
 
@@ -1140,7 +1197,7 @@ async def handle_webapp_join(request: web.Request):
     user_obj = SimpleUserObj(uid, full_name, user_info.get("username"))
 
     ip = get_client_ip(request)
-    log.info("WebApp попытка участия: user=%s (%s), gid=%s, IP=%s", uid, full_name, gid, ip)
+    log.info("WebApp попытка участия: user=%s (%s), gid=%s, IP=%s, DeviceID=%s", uid, full_name, gid, ip, device_id)
 
     reply_result = {"text": "", "ok": True}
     async def webapp_reply(msg: str, kb_markup=None):
@@ -1149,7 +1206,7 @@ async def handle_webapp_join(request: web.Request):
             reply_result["ok"] = False
 
     if GLOBAL_BOT_INSTANCE:
-        await process_join_user(GLOBAL_BOT_INSTANCE, gid, user_obj, webapp_reply, ip_address=ip)
+        await process_join_user(GLOBAL_BOT_INSTANCE, gid, user_obj, webapp_reply, ip_address=ip, device_id=device_id)
         # Также отправляем уведомление пользователю в личку от бота, если он начал с ним диалог
         try:
             ga = get_ga(gid)
