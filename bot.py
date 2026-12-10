@@ -139,6 +139,12 @@ try:
 except Exception:
     pass
 
+try:
+    db.execute("ALTER TABLE giveaways ADD COLUMN post_messages TEXT DEFAULT ''")
+    db.commit()
+except Exception:
+    pass
+
 
 def now_ts() -> int:
     return int(datetime.now(TZ).timestamp())
@@ -263,18 +269,42 @@ async def publish(bot: Bot, gid: int):
     ga = get_ga(gid)
     if not ga:
         return
-    target_channel = ga["channel_id"] or DEFAULT_CHANNEL_ID
+
+    main_channel = ga["channel_id"] or DEFAULT_CHANNEL_ID
+    # Собираем все каналы для публикации: основной + каналы спонсоров/партнеров
+    all_target_channels = [main_channel] if main_channel else []
+    extra_raw = ga.get("extra_channels") or ""
+    for ch in re.split(r'[,\s]+', extra_raw.strip()):
+        ch = ch.strip()
+        if ch and ch not in all_target_channels:
+            all_target_channels.append(ch)
+
     preview = dict(ga)
     preview["status"] = "active"
+    published_msgs = {} # channel -> message_id
+    primary_msg_id = None
+
     try:
-        if ga["photo"]:
-            msg = await bot.send_photo(target_channel, ga["photo"], caption=post_caption(preview),
-                                       reply_markup=post_keyboard(ga))
-        else:
-            msg = await bot.send_message(target_channel, post_caption(preview), reply_markup=post_keyboard(ga))
-        db.execute("UPDATE giveaways SET status='active', message_id=? WHERE id=?", (msg.message_id, gid))
+        for ch in all_target_channels:
+            try:
+                if ga["photo"]:
+                    m = await bot.send_photo(ch, ga["photo"], caption=post_caption(preview),
+                                             reply_markup=post_keyboard(ga))
+                else:
+                    m = await bot.send_message(ch, post_caption(preview), reply_markup=post_keyboard(ga))
+                published_msgs[str(ch)] = m.message_id
+                if primary_msg_id is None:
+                    primary_msg_id = m.message_id
+                log.info("Розыгрыш #%s успешно опубликован в канале %s (msg_id=%s)", gid, ch, m.message_id)
+            except Exception as e:
+                log.error("Ошибка публикации розыгрыша #%s в канале %s: %s", gid, ch, e)
+
+        if not published_msgs:
+            raise RuntimeError("Не удалось опубликовать пост ни в одном из каналов")
+
+        db.execute("UPDATE giveaways SET status='active', message_id=?, post_messages=? WHERE id=?",
+                   (primary_msg_id, json.dumps(published_msgs), gid))
         db.commit()
-        log.info("Розыгрыш #%s опубликован в канале %s", gid, target_channel)
     except Exception as e:
         db.execute("UPDATE giveaways SET status='scheduled' WHERE id=? AND status='publishing'", (gid,))
         db.commit()
@@ -323,10 +353,25 @@ async def publish_results_post(bot: Bot, gid: int):
     ga = get_ga(gid)
     if not ga:
         return
-    target_channel = ga["channel_id"] or DEFAULT_CHANNEL_ID
-    if not target_channel:
+    main_channel = ga["channel_id"] or DEFAULT_CHANNEL_ID
+    if not main_channel:
         log.warning("Не указан канал для розыгрыша #%s", gid)
         return
+
+    # Каналы для подведения итогов: основной + каналы спонсоров/партнеров
+    all_target_channels = [main_channel]
+    extra_raw = ga.get("extra_channels") or ""
+    for ch in re.split(r'[,\s]+', extra_raw.strip()):
+        ch = ch.strip()
+        if ch and ch not in all_target_channels:
+            all_target_channels.append(ch)
+
+    published_msgs = {}
+    try:
+        if ga.get("post_messages"):
+            published_msgs = json.loads(ga["post_messages"])
+    except Exception:
+        pass
 
     users = db.execute("SELECT user_id FROM participants WHERE giveaway_id=?", (gid,)).fetchall()
     ws = winners_of(gid)
@@ -377,76 +422,82 @@ async def publish_results_post(bot: Bot, gid: int):
     else:
         log.info("Завершение стороннего розыгрыша #%s, публикуем стандартный текстовый пост без фото", gid)
 
-    reply_to = ga["message_id"] if ga["message_id"] else None
-    # Telegram считает лимит подписи после обработки HTML, а не по длине исходного текста.
-    # Короткая подпись надёжно пропускает фото даже при большом числе победителей.
     caption_text = (results_text if len(results_text) <= 900
                     else "🎉 <b>Итоги розыгрыша!</b>\n\nПобедители перечислены ниже отдельным сообщением.")
 
-    sent = False
-    photo_sent = False
-    if photo_source:
-        photo_input = await get_results_photo_input(photo_source)
-        try:
-            await bot.send_photo(
-                chat_id=target_channel,
-                photo=photo_input,
-                caption=caption_text,
-                reply_markup=results_kb,
-                reply_to_message_id=reply_to
-            )
-            sent = photo_sent = True
-        except Exception as e:
-            log.warning("Не удалось отправить фото с reply_to в %s: %s", target_channel, e)
-            try:
-                photo_input_retry = await get_results_photo_input(photo_source)
-                await bot.send_photo(
-                    chat_id=target_channel,
-                    photo=photo_input_retry,
-                    caption=caption_text,
-                    reply_markup=results_kb
-                )
-                sent = photo_sent = True
-            except Exception as e2:
-                log.warning("Не удалось отправить фото без reply_to в %s: %s. Пробуем текстом.", target_channel, e2)
+    any_sent = False
+    for target_ch in all_target_channels:
+        reply_to = published_msgs.get(str(target_ch))
+        if not reply_to and str(target_ch) == str(main_channel):
+            reply_to = ga["message_id"]
 
-    if not sent and photo_source:
-        backup = "https://i.ibb.co/BVjvkZ6m/GPT-Image-2-6-26-12-09-e917641a.png"
-        if photo_source != backup:
+        sent = False
+        photo_sent = False
+        if photo_source:
+            photo_input = await get_results_photo_input(photo_source)
             try:
-                await bot.send_photo(chat_id=target_channel, photo=backup,
-                                     caption=caption_text, reply_markup=results_kb)
+                await bot.send_photo(
+                    chat_id=target_ch,
+                    photo=photo_input,
+                    caption=caption_text,
+                    reply_markup=results_kb,
+                    reply_to_message_id=reply_to
+                )
                 sent = photo_sent = True
             except Exception as e:
-                log.warning("Резервное фото итогов недоступно: %s", e)
-    if not sent:
-        log.error("Фото итогов для розыгрыша #%s недоступно; публикуем текст", gid)
-        try:
-            await bot.send_message(
-                chat_id=target_channel,
-                text=results_text,
-                reply_markup=results_kb,
-                reply_to_message_id=reply_to
-            )
-            sent = True
-        except Exception as e:
-            log.warning("Не удалось отправить текст итогов с reply_to в %s: %s", target_channel, e)
+                log.warning("Не удалось отправить фото с reply_to в %s: %s", target_ch, e)
+                try:
+                    photo_input_retry = await get_results_photo_input(photo_source)
+                    await bot.send_photo(
+                        chat_id=target_ch,
+                        photo=photo_input_retry,
+                        caption=caption_text,
+                        reply_markup=results_kb
+                    )
+                    sent = photo_sent = True
+                except Exception as e2:
+                    log.warning("Не удалось отправить фото без reply_to в %s: %s. Пробуем текстом.", target_ch, e2)
+
+        if not sent and photo_source:
+            backup = "https://i.ibb.co/BVjvkZ6m/GPT-Image-2-6-26-12-09-e917641a.png"
+            if photo_source != backup:
+                try:
+                    await bot.send_photo(chat_id=target_ch, photo=backup,
+                                         caption=caption_text, reply_markup=results_kb)
+                    sent = photo_sent = True
+                except Exception as e:
+                    log.warning("Резервное фото итогов недоступно: %s", e)
+        if not sent:
             try:
                 await bot.send_message(
-                    chat_id=target_channel,
+                    chat_id=target_ch,
                     text=results_text,
-                    reply_markup=results_kb
+                    reply_markup=results_kb,
+                    reply_to_message_id=reply_to
                 )
                 sent = True
-            except Exception as e2:
-                log.error("КРИТИЧЕСКАЯ ОШИБКА: не удалось отправить итоги в канал %s: %s", target_channel, e2)
+            except Exception as e:
+                log.warning("Не удалось отправить текст итогов с reply_to в %s: %s", target_ch, e)
+                try:
+                    await bot.send_message(
+                        chat_id=target_ch,
+                        text=results_text,
+                        reply_markup=results_kb
+                    )
+                    sent = True
+                except Exception as e2:
+                    log.error("КРИТИЧЕСКАЯ ОШИБКА: не удалось отправить итоги в канал %s: %s", target_ch, e2)
 
-    if photo_sent and caption_text != results_text:
-        try:
-            await bot.send_message(chat_id=target_channel, text=results_text, reply_markup=results_kb)
-        except Exception as e:
-            log.error("Не удалось отправить полный список победителей #%s: %s", gid, e)
-    return sent
+        if photo_sent and caption_text != results_text:
+            try:
+                await bot.send_message(chat_id=target_ch, text=results_text, reply_markup=results_kb)
+            except Exception as e:
+                log.error("Не удалось отправить полный список победителей в %s: %s", target_ch, e)
+
+        if sent:
+            any_sent = True
+
+    return any_sent
 
 
 async def finish_timed(bot: Bot, gid: int):
