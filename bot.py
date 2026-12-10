@@ -596,7 +596,7 @@ async def scheduler(bot: Bot):
                 log.exception("Не удалось опубликовать розыгрыш #%s", ga["id"])
 
         for ga in db.execute(
-            "SELECT id FROM giveaways WHERE status='active' AND kind != 'quick' AND end_at<=?", (t,)
+            "SELECT id FROM giveaways WHERE status='active' AND kind != 'quick' AND end_at<=? AND (sub_targets_json IS NULL OR sub_targets_json='')", (t,)
         ).fetchall():
             try:
                 await finish_timed(bot, ga["id"])
@@ -814,7 +814,14 @@ async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address:
         await finish_timed(bot, gid)
         return
 
-    await send_func(f"✅ <b>Вы участвуете в розыгрыше!</b>\n\n⏰ Итоги: <b>{fmt_ts(ga['end_at'])}</b>", back_kb)
+    try:
+        targets = json.loads(ga.get("sub_targets_json") or "{}")
+    except Exception:
+        targets = {}
+    if targets:
+        await send_func("✅ <b>Вы участвуете в розыгрыше!</b>\n\n🏁 Итоги будут подведены только после достижения заданного количества подписчиков.", back_kb)
+    else:
+        await send_func(f"✅ <b>Вы участвуете в розыгрыше!</b>\n\n⏰ Итоги: <b>{fmt_ts(ga['end_at'])}</b>", back_kb)
 
 
 @router.callback_query(F.data.startswith("join:"))
@@ -1175,6 +1182,12 @@ async def ask_sub_target_step(m: Message, state: FSMContext):
     idx = d.get("sub_targets_idx", 0)
     
     if idx >= len(chs):
+        d = await state.get_data()
+        if d.get("sub_targets_map"):
+            # Если задан хотя бы один порог подписчиков, это единственное
+            # условие завершения: без лимита участников и без таймера.
+            await state.update_data(max_participants=None, end_at=None)
+            return await ask_post_at(m, state)
         return await ask_max_participants(m, state)
         
     current_ch = chs[idx]
@@ -1202,6 +1215,10 @@ async def sub_target_skip(cb: CallbackQuery, state: FSMContext):
 @router.callback_query(New.sub_targets, F.data == "subtarget:skip_all")
 async def sub_target_skip_all(cb: CallbackQuery, state: FSMContext):
     await cb.answer()
+    d = await state.get_data()
+    if d.get("sub_targets_map"):
+        await state.update_data(max_participants=None, end_at=None)
+        return await ask_post_at(cb.message, state)
     await ask_max_participants(cb.message, state)
 
 
@@ -1341,6 +1358,7 @@ async def show_preview(m: Message, state: FSMContext):
     if d.get("max_participants"):
         cap += f"\n— лимит участников: {d['max_participants']}"
     if st_map:
+        cap += "\n— завершение: <b>только после достижения всех заданных порогов подписчиков</b>"
         cap += "\n— необходимое количество подписчиков для итогов:"
         for ch, target_count in st_map.items():
             cap += f"\n  • {html.escape(str(ch))}:  {target_count} подписчиков"
@@ -1563,8 +1581,8 @@ async def handle_webapp_page(request):
                 }});
                 const data = await response.json();
                 spinner.style.display = 'none';
-                status.innerHTML = data.message || 'Не удалось обработать участие.';
                 if (data.channels && data.channels.length) {{
+                    status.textContent = 'Вы не подписаны на этот канал:';
                     data.channels.forEach(function(ch) {{
                         const link = document.createElement('a');
                         link.className = 'channel-btn';
@@ -1573,6 +1591,8 @@ async def handle_webapp_page(request):
                         link.textContent = '📢 ' + ch.title;
                         actionBtns.appendChild(link);
                     }});
+                }} else {{
+                    status.textContent = data.message || 'Не удалось обработать участие.';
                 }}
                 closeBtn.style.display = 'inline-block';
             }} catch (e) {{
