@@ -1,3 +1,7 @@
+import urllib.parse
+import hmac
+import hashlib
+import json
 # -*- coding: utf-8 -*-
 """
 Telegram-бот для розыгрышей в любом канале (мульти-пользовательский сервис).
@@ -117,6 +121,12 @@ try:
 except Exception:
     pass
 
+try:
+    db.execute("ALTER TABLE participants ADD COLUMN ip_address TEXT")
+    db.commit()
+except Exception:
+    pass
+
 
 def now_ts() -> int:
     return int(datetime.now(TZ).timestamp())
@@ -223,7 +233,12 @@ def get_channel_or_post_link(ga) -> str | None:
 
 def post_keyboard(ga) -> InlineKeyboardMarkup | None:
     label = ga["button"]
-    if BOT_USERNAME:
+    render_url = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+    # Если указан URL сервиса, используем WebApp кнопку для точной проверки реального IP устройства
+    if render_url and render_url.startswith("http"):
+        from aiogram.types import WebAppInfo
+        btn = InlineKeyboardButton(text=label, web_app=WebAppInfo(url=f"{render_url}/webapp?gid={ga['id']}"))
+    elif BOT_USERNAME:
         btn = InlineKeyboardButton(text=label, url=f"https://t.me/{BOT_USERNAME}?start=join_{ga['id']}")
     else:
         btn = InlineKeyboardButton(text=label, callback_data=f"join:{ga['id']}")
@@ -302,7 +317,8 @@ async def publish_results_post(bot: Bot, gid: int):
             f"🎉 <b>Итоги розыгрыша!</b>\n\n"
             f"Конкурс завершён. Всего участников: <b>{len(users)}</b>.\n\n"
             f"<b>{title}:</b>\n{winners_list}\n\n"
-            f"Поздравляем победителей! 🥳"
+            f"Поздравляем победителей! 🥳\n\n"
+            f"Время на отписку для получения скина 2 минуты, писать сюда - @tokyonahelper"
         )
     else:
         results_text = (
@@ -456,8 +472,8 @@ async def is_subscribed(bot: Bot, channel_id: str, user_id: int) -> bool:
         return True
 
 
-async def process_join_user(bot: Bot, gid: int, user, send_func):
-    """Регистрация участника с удобной кнопкой возврата в канал"""
+async def process_join_user(bot: Bot, gid: int, user, send_func, ip_address: str | None = None):
+    """Регистрация участника с удобной кнопкой возврата в канал и защитой от мультиаккаунтов"""
     ga = get_ga(gid)
     channel_link = get_channel_or_post_link(ga) if ga else None
     back_kb = None
@@ -490,13 +506,28 @@ async def process_join_user(bot: Bot, gid: int, user, send_func):
             sub_kb
         )
 
+    # Проверка, участвует ли уже сам пользователь
+    existing_user = db.execute("SELECT user_id FROM participants WHERE giveaway_id=? AND user_id=?",
+                               (gid, user.id)).fetchone()
+    if existing_user:
+        return await send_func("✅ <b>Вы уже участвуете в этом розыгрыше!</b>\n\nЖелаем удачи!", back_kb)
+
+    # Анти-мультиаккаунт: проверка по IP адресу
+    if ip_address:
+        dup_ip = db.execute("SELECT user_id FROM participants WHERE giveaway_id=? AND ip_address=? AND user_id!=?",
+                            (gid, ip_address, user.id)).fetchone()
+        if dup_ip:
+            log.warning("Блокировка мультиаккаунта: user %s с IP %s уже участвовал как user %s в розыгрыше #%s",
+                        user.id, ip_address, dup_ip["user_id"], gid)
+            return await send_func("❌ <b>Использование других аккаунтов для увеличения шансов победы запрещено.</b>", back_kb)
+
     if ga["kind"] == "quick":
         async with quick_lock:
             ga = get_ga(gid)
             if ga["status"] != "active":
                 return await send_func("⛔ Розыгрыш уже завершён, победитель определён.", back_kb)
-            db.execute("INSERT OR IGNORE INTO participants VALUES (?,?,?,?,1)",
-                       (gid, user.id, user.full_name, now_ts()))
+            db.execute("INSERT OR IGNORE INTO participants (giveaway_id, user_id, name, joined_at, is_winner, ip_address) VALUES (?,?,?,?,1,?)",
+                       (gid, user.id, user.full_name, now_ts(), ip_address))
             db.execute("UPDATE giveaways SET status='finished' WHERE id=?", (gid,))
             db.commit()
         await send_func("🎉 <b>Поздравляем! Вы нажали первым и ПОБЕДИЛИ!</b>", back_kb)
@@ -511,8 +542,8 @@ async def process_join_user(bot: Bot, gid: int, user, send_func):
         return
 
     # обычный розыгрыш
-    cur = db.execute("INSERT OR IGNORE INTO participants VALUES (?,?,?,?,0)",
-                     (gid, user.id, user.full_name, now_ts()))
+    cur = db.execute("INSERT OR IGNORE INTO participants (giveaway_id, user_id, name, joined_at, is_winner, ip_address) VALUES (?,?,?,?,0,?)",
+                     (gid, user.id, user.full_name, now_ts(), ip_address))
     db.commit()
     if cur.rowcount == 0:
         return await send_func("✅ <b>Вы уже участвуете в этом розыгрыше!</b>\n\nЖелаем удачи!", back_kb)
@@ -931,19 +962,213 @@ async def confirm_ok(cb: CallbackQuery, state: FSMContext, bot: Bot):
 
 
 
-# ───────────────────────── веб-сервер для Render (Web Service) ─────────────────────────
+# ───────────────────────── веб-сервер для Render и WebApp (Anti-Cheat IP) ─────────────────────────
+GLOBAL_BOT_INSTANCE: Bot | None = None
+
+def get_client_ip(request: web.Request) -> str:
+    cf_ip = request.headers.get("CF-Connecting-IP")
+    if cf_ip:
+        return cf_ip.strip()
+    x_forwarded_for = request.headers.get("X-Forwarded-For")
+    if x_forwarded_for:
+        return x_forwarded_for.split(",")[0].strip()
+    x_real_ip = request.headers.get("X-Real-IP")
+    if x_real_ip:
+        return x_real_ip.strip()
+    peername = request.transport.get_extra_info("peername") if request.transport else None
+    if peername:
+        return str(peername[0])
+    return "unknown"
+
+def validate_webapp_init_data(init_data: str, bot_token: str) -> dict | None:
+    try:
+        parsed = dict(urllib.parse.parse_qsl(init_data, keep_blank_values=True))
+        if "hash" not in parsed:
+            return None
+        received_hash = parsed.pop("hash")
+        data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(parsed.items()))
+        secret_key = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
+        calc_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
+        if calc_hash != received_hash:
+            return None
+        if "user" in parsed:
+            parsed["user"] = json.loads(parsed["user"])
+        return parsed
+    except Exception as e:
+        log.warning("Ошибка валидации init_data WebApp: %s", e)
+        return None
+
 async def handle_ping(request):
     return web.Response(text="Bot is running!")
+
+async def handle_webapp_page(request):
+    gid = request.query.get("gid", "")
+    html_content = f"""<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>Участие в розыгрыше</title>
+    <script src="https://telegram.org/js/telegram-web-app.js"></script>
+    <style>
+        body {{
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            background: var(--tg-theme-bg-color, #18222d);
+            color: var(--tg-theme-text-color, #ffffff);
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            height: 100vh;
+            margin: 0;
+            padding: 20px;
+            box-sizing: border-box;
+            text-align: center;
+        }}
+        .spinner {{
+            width: 44px;
+            height: 44px;
+            border: 4px solid rgba(255,255,255,0.2);
+            border-top-color: var(--tg-theme-button-color, #2481cc);
+            border-radius: 50%;
+            animation: spin 0.8s linear infinite;
+            margin-bottom: 20px;
+        }}
+        @keyframes spin {{
+            to {{ transform: rotate(360deg); }}
+        }}
+        .msg {{
+            font-size: 16px;
+            line-height: 1.4;
+            max-width: 320px;
+        }}
+        .btn {{
+            margin-top: 24px;
+            background: var(--tg-theme-button-color, #2481cc);
+            color: var(--tg-theme-button-text-color, #ffffff);
+            border: none;
+            padding: 12px 24px;
+            border-radius: 10px;
+            font-size: 15px;
+            font-weight: 600;
+            cursor: pointer;
+            display: none;
+        }}
+    </style>
+</head>
+<body>
+    <div id="spinner" class="spinner"></div>
+    <div id="status" class="msg">Проверка и регистрация участия...</div>
+    <button id="closeBtn" class="btn" onclick="Telegram.WebApp.close()">Закрыть</button>
+
+    <script>
+        const tg = window.Telegram.WebApp;
+        tg.ready();
+        tg.expand();
+
+        async function register() {{
+            const initData = tg.initData;
+            const gid = "{gid}";
+            if (!initData) {{
+                document.getElementById('spinner').style.display = 'none';
+                document.getElementById('status').innerText = 'Откройте регистрацию внутри Telegram!';
+                document.getElementById('closeBtn').style.display = 'inline-block';
+                return;
+            }}
+
+            try {{
+                const res = await fetch('/api/webapp-join', {{
+                    method: 'POST',
+                    headers: {{ 'Content-Type': 'application/json' }},
+                    body: JSON.stringify({{ initData: initData, gid: gid }})
+                }});
+                const data = await res.json();
+                document.getElementById('spinner').style.display = 'none';
+                document.getElementById('status').innerHTML = data.message || (data.ok ? '✅ Успешно!' : '❌ Ошибка');
+                document.getElementById('closeBtn').style.display = 'inline-block';
+
+                if (data.ok) {{
+                    setTimeout(() => {{
+                        tg.close();
+                    }}, 1500);
+                }}
+            }} catch (e) {{
+                document.getElementById('spinner').style.display = 'none';
+                document.getElementById('status').innerText = 'Ошибка соединения с сервером.';
+                document.getElementById('closeBtn').style.display = 'inline-block';
+            }}
+        }}
+
+        register();
+    </script>
+</body>
+</html>"""
+    return web.Response(text=html_content, content_type="text/html", charset="utf-8")
+
+class SimpleUserObj:
+    def __init__(self, uid: int, full_name: str, username: str | None = None):
+        self.id = uid
+        self.full_name = full_name
+        self.username = username
+
+async def handle_webapp_join(request: web.Request):
+    try:
+        data = await request.json()
+        init_data = data.get("initData", "")
+        gid = int(data.get("gid", 0))
+    except Exception:
+        return web.json_response({"ok": False, "message": "Некорректный запрос"}, status=400)
+
+    val = validate_webapp_init_data(init_data, BOT_TOKEN)
+    if not val or "user" not in val:
+        return web.json_response({"ok": False, "message": "Недействительная сессия Telegram"}, status=403)
+
+    user_info = val["user"]
+    uid = user_info.get("id")
+    first_name = user_info.get("first_name", "")
+    last_name = user_info.get("last_name", "")
+    full_name = f"{first_name} {last_name}".strip() or "Пользователь"
+    user_obj = SimpleUserObj(uid, full_name, user_info.get("username"))
+
+    ip = get_client_ip(request)
+    log.info("WebApp попытка участия: user=%s (%s), gid=%s, IP=%s", uid, full_name, gid, ip)
+
+    reply_result = {"text": "", "ok": True}
+    async def webapp_reply(msg: str, kb_markup=None):
+        reply_result["text"] = msg
+        if "Использование других аккаунтов" in msg or "завершён" in msg or "не подписаны" in msg:
+            reply_result["ok"] = False
+
+    if GLOBAL_BOT_INSTANCE:
+        await process_join_user(GLOBAL_BOT_INSTANCE, gid, user_obj, webapp_reply, ip_address=ip)
+        # Также отправляем уведомление пользователю в личку от бота, если он начал с ним диалог
+        try:
+            ga = get_ga(gid)
+            channel_link = get_channel_or_post_link(ga) if ga else None
+            back_kb = None
+            if channel_link:
+                back_kb = InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(text="📢 Вернуться в канал", url=channel_link)
+                ]])
+            await GLOBAL_BOT_INSTANCE.send_message(uid, reply_result["text"], reply_markup=back_kb)
+        except Exception:
+            pass
+    else:
+        reply_result = {"ok": False, "text": "Бот временно недоступен"}
+
+    return web.json_response({"ok": reply_result["ok"], "message": reply_result["text"]})
 
 async def start_web_server():
     port = int(os.getenv("PORT", 8080))
     app = web.Application()
     app.router.add_get("/", handle_ping)
+    app.router.add_get("/webapp", handle_webapp_page)
+    app.router.add_post("/api/webapp-join", handle_webapp_join)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
-    log.info("Web-сервер запущен на порту %s", port)
+    log.info("Web-сервер запущен на порту %s (с поддержкой WebApp)", port)
 
 async def keep_alive():
     """Периодический пинг веб-сервера для предотвращения засыпания контейнера Render."""
@@ -970,7 +1195,9 @@ async def unknown_message(m: Message):
 
 # ───────────────────────── запуск ─────────────────────────
 async def main():
+    global GLOBAL_BOT_INSTANCE
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    GLOBAL_BOT_INSTANCE = bot
     dp = Dispatcher()
     dp.include_router(router)
     asyncio.create_task(scheduler(bot))
