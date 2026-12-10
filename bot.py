@@ -553,65 +553,113 @@ async def finish_timed(bot: Bot, gid: int):
             pass
 
 
+async def _check_one_channel_target(bot: Bot, gid: int, channel: str, info: dict):
+    """Проверяет один канал. Возвращает (channel, достигнут ли порог, обновлённая info)."""
+    target_count = info.get("target_count")
+    # Совместимость со старыми розыгрышами, где хранился прирост от базового числа.
+    if target_count is None and info.get("target_gain") is not None and info.get("base_count") is not None:
+        target_count = int(info["base_count"]) + int(info["target_gain"])
+    if target_count is None or int(target_count) <= 0:
+        return channel, True, info
+
+    try:
+        # Запросы для разных каналов выполняются параллельно, а не друг за другом.
+        current_count = await asyncio.wait_for(
+            bot.get_chat_member_count(channel), timeout=4
+        )
+        reached = current_count >= int(target_count)
+        info["reached"] = reached
+        log.info(
+            "Проверка порога розыгрыша #%s: канал %s — %s/%s подписчиков%s",
+            gid, channel, current_count, target_count,
+            " (достигнут)" if reached else ""
+        )
+        return channel, reached, info
+    except Exception as exc:
+        log.warning(
+            "Не удалось проверить подписчиков канала %s для конкурса #%s: %s",
+            channel, gid, exc
+        )
+        return channel, False, info
+
+
 async def scheduler(bot: Bot):
-    """Публикует запланированные посты и подводит итоги, не блокируя весь цикл одним сбоем."""
+    """Планировщик: проверяет пороги часто и параллельно, затем завершает конкурс."""
     while True:
         t = now_ts()
-        for ga in db.execute("SELECT id FROM giveaways WHERE status='scheduled' AND post_at<=?",
-                             (t,)).fetchall():
+        for ga in db.execute(
+            "SELECT id FROM giveaways WHERE status='scheduled' AND post_at<=?", (t,)
+        ).fetchall():
             try:
                 await publish(bot, ga["id"])
             except Exception:
                 log.exception("Не удалось опубликовать розыгрыш #%s", ga["id"])
-        for ga in db.execute("SELECT id FROM giveaways WHERE status='active' AND kind != 'quick' "
-                             "AND end_at<=?", (t,)).fetchall():
+
+        for ga in db.execute(
+            "SELECT id FROM giveaways WHERE status='active' AND kind != 'quick' AND end_at<=?", (t,)
+        ).fetchall():
             try:
                 await finish_timed(bot, ga["id"])
             except Exception:
                 log.exception("Не удалось завершить розыгрыш #%s", ga["id"])
 
-        # Проверка абсолютного порога подписчиков для автоматической публикации итогов.
-        for ga in db.execute("SELECT id, sub_targets_json FROM giveaways WHERE status='active' AND sub_targets_json != ''").fetchall():
+        # Telegram Bot API не присылает отдельное событие об изменении общего
+        # количества подписчиков. Поэтому опрашиваем каждый канал раз в ~1 секунду.
+        # Проверки каналов одного конкурса выполняются одновременно.
+        active_giveaways = db.execute(
+            "SELECT id, sub_targets_json FROM giveaways "
+            "WHERE status='active' AND sub_targets_json != ''"
+        ).fetchall()
+        for ga in active_giveaways:
             gid = ga["id"]
-            raw_st = ga["sub_targets_json"]
-            if not raw_st:
-                continue
             try:
-                st = json.loads(raw_st)
-                all_reached = True
-                has_targets = False
-                for ch, info in st.items():
-                    target_count = info.get("target_count")
-                    # Старые активные конкурсы: преобразуем старый прирост в абсолютный порог.
-                    if target_count is None and info.get("target_gain") is not None and info.get("base_count") is not None:
-                        target_count = int(info["base_count"]) + int(info["target_gain"])
-                    if target_count is not None and int(target_count) > 0:
-                        has_targets = True
-                        try:
-                            curr_cnt = await asyncio.wait_for(bot.get_chat_member_count(ch), timeout=10)
-                            if curr_cnt >= int(target_count):
-                                info["reached"] = True
-                            else:
-                                all_reached = False
-                        except Exception as ex:
-                            log.warning("Не удалось проверить число подписчиков для %s в розыгрыше #%s: %s", ch, gid, ex)
-                            all_reached = False
+                st = json.loads(ga["sub_targets_json"] or "{}")
+                if not isinstance(st, dict) or not st:
+                    continue
+
+                checks = await asyncio.gather(*(
+                    _check_one_channel_target(bot, gid, str(channel), info)
+                    for channel, info in st.items()
+                ))
+                all_reached = all(reached for _, reached, _ in checks)
+                has_targets = any(
+                    info.get("target_count") is not None or
+                    (info.get("target_gain") is not None and info.get("base_count") is not None)
+                    for _, _, info in checks
+                )
+                # Сохраняем актуальное состояние флагов для диагностики и рестарта.
+                db.execute(
+                    "UPDATE giveaways SET sub_targets_json=? WHERE id=? AND status='active'",
+                    (json.dumps({channel: info for channel, _, info in checks}), gid)
+                )
+                db.commit()
+
                 if has_targets and all_reached:
-                    log.info("Порог подписчиков достигнут для розыгрыша #%s! Автоматически публикуем итоги.", gid)
+                    log.info(
+                        "Все пороги подписчиков достигнуты для розыгрыша #%s. "
+                        "Немедленно подводим итоги.", gid
+                    )
                     try:
                         await finish_timed(bot, gid)
-                    except Exception as e:
-                        log.exception("Ошибка автоматического завершения розыгрыша #%s по порогу подписчиков: %s", gid, e)
-            except Exception as e:
-                log.warning("Ошибка проверки порога подписчиков для #%s: %s", gid, e)
-        for ga in db.execute("SELECT id FROM giveaways WHERE status='results_pending'").fetchall():
+                    except Exception:
+                        log.exception(
+                            "Ошибка автоматического завершения розыгрыша #%s по порогу подписчиков", gid
+                        )
+            except Exception:
+                log.exception("Ошибка проверки порога подписчиков для розыгрыша #%s", gid)
+
+        for ga in db.execute(
+            "SELECT id FROM giveaways WHERE status='results_pending'"
+        ).fetchall():
             try:
                 if await publish_results_post(bot, ga["id"]):
                     db.execute("UPDATE giveaways SET status='finished' WHERE id=?", (ga["id"],))
                     db.commit()
             except Exception:
                 log.exception("Не удалось повторить отправку итогов #%s", ga["id"])
-        await asyncio.sleep(5)
+
+        # Минимальный интервал опроса. Фактическая задержка зависит от ответа Telegram API.
+        await asyncio.sleep(1)
 
 
 # ───────────────────────── участие (кнопка в канале) ─────────────────────────
