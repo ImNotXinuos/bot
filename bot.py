@@ -854,10 +854,7 @@ async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address:
         return await send_func("✅ <b>Вы уже участвуете в этом розыгрыше!</b>\n\nЖелаем удачи!", back_kb)
 
     current_cnt = count_participants(gid)
-    # Для конкурсов с целями по подписчикам автоматическое завершение
-    # по лимиту участников отключено. Организатор всё ещё может вручную
-    # завершить такой конкурс командой /finish <id>.
-    if ga["max_participants"] and current_cnt >= ga["max_participants"] and not ga.get("sub_targets_json"):
+    if ga["max_participants"] and current_cnt >= ga["max_participants"]:
         await send_func("✅ <b>Вы успешно зарегистрировались!</b>\n\nЛимит участников набран, подводим итоги!", back_kb)
         await finish_timed(bot, gid)
         return
@@ -1004,6 +1001,10 @@ async def finish_cmd(m: Message, bot: Bot, state: FSMContext):
         return await m.answer("Вы не являетесь создателем этого розыгрыша.")
     if ga["status"] == "finished":
         return await m.answer(f"Розыгрыш #{gid} уже завершён.")
+    if ga.get("sub_targets_json"):
+        return await m.answer(
+            "Этот розыгрыш завершается только после достижения заданного количества подписчиков во всех указанных каналах."
+        )
     if ga["status"] != "active":
         return await m.answer(f"Розыгрыш #{gid} не активен (статус: {ga['status']}).")
     await finish_timed(bot, gid)
@@ -1111,6 +1112,9 @@ async def extra_channels_skip(cb: CallbackQuery, state: FSMContext):
 async def extra_channels_input(m: Message, state: FSMContext, bot: Bot):
     raw_channels = m.text.replace(",", " ").split()
     valid_channels = []
+    # Храним читаемые названия партнёрских каналов для следующих шагов FSM.
+    # Без инициализации словаря возникал NameError: extra_channel_labels is not defined.
+    extra_channel_labels = {}
     
     for ch in raw_channels:
         ch = ch.strip()
