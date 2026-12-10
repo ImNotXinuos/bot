@@ -318,7 +318,7 @@ async def publish(bot: Bot, gid: int):
             targets_dict = json.loads(sub_targets_val) if isinstance(sub_targets_val, str) else sub_targets_val
             for ch_key, info in targets_dict.items():
                 try:
-                    count = await bot.get_chat_member_count(ch_key)
+                    count = await asyncio.wait_for(bot.get_chat_member_count(ch_key), timeout=10)
                     info["base_count"] = count
                     log.info("Зафиксирован базовый счетчик подписчиков для %s в розыгрыше #%s: %s", ch_key, gid, count)
                 except Exception as ex:
@@ -335,10 +335,14 @@ async def publish(bot: Bot, gid: int):
         for ch in all_target_channels:
             try:
                 if ga["photo"]:
-                    m = await bot.send_photo(ch, ga["photo"], caption=post_caption(preview),
-                                             reply_markup=post_keyboard(ga))
+                    m = await asyncio.wait_for(
+                        bot.send_photo(ch, ga["photo"], caption=post_caption(preview),
+                                       reply_markup=post_keyboard(ga)),
+                        timeout=25)
                 else:
-                    m = await bot.send_message(ch, post_caption(preview), reply_markup=post_keyboard(ga))
+                    m = await asyncio.wait_for(
+                        bot.send_message(ch, post_caption(preview), reply_markup=post_keyboard(ga)),
+                        timeout=25)
                 published_msgs[str(ch)] = m.message_id
                 if primary_msg_id is None:
                     primary_msg_id = m.message_id
@@ -1328,6 +1332,8 @@ async def confirm_no(cb: CallbackQuery, state: FSMContext):
 
 @router.callback_query(New.confirm, F.data == "ok")
 async def confirm_ok(cb: CallbackQuery, state: FSMContext, bot: Bot):
+    # Сразу подтверждаем нажатие, чтобы Telegram не показывал вечную загрузку кнопки.
+    await cb.answer("Запускаю публикацию…")
     d = await state.get_data()
     await state.clear()
     
@@ -1344,7 +1350,6 @@ async def confirm_ok(cb: CallbackQuery, state: FSMContext, bot: Bot):
          cb.from_user.id, d.get("extra_channels", ""), st_json))
     db.commit()
     gid = cur.lastrowid
-    await cb.answer()
     if d["post_at"] <= now_ts() + 5:
         try:
             await publish(bot, gid)
