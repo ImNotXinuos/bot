@@ -245,12 +245,15 @@ def post_caption(ga) -> str:
             try:
                 targets = json.loads(sub_raw) if isinstance(sub_raw, str) else sub_raw
                 for ch, info in targets.items():
+                    if not isinstance(info, dict):
+                        info = {"target_count": info}
                     target_count = info.get("target_count")
                     # Поддержка старых розыгрышей, созданных до смены формата.
                     if target_count is None and info.get("target_gain") is not None and info.get("base_count") is not None:
                         target_count = int(info["base_count"]) + int(info["target_gain"])
+                    display_name = info.get("display") or str(ch)
                     if target_count:
-                        body += f"\n👥 Для подведения итогов необходимо подписчиков в {html.escape(str(ch))}: <b>{target_count}</b>"
+                        body += f"\n👥 Для подведения итогов необходимо подписчиков в {html.escape(str(display_name))}: <b>{target_count}</b>"
             except Exception:
                 log.exception("Не удалось сформировать подпись порога подписчиков для розыгрыша")
         if ga.get("end_at"):
@@ -280,6 +283,46 @@ def post_keyboard(ga) -> InlineKeyboardMarkup | None:
     return InlineKeyboardMarkup(inline_keyboard=[[btn]])
 
 
+async def ensure_sub_target_displays(bot: Bot, gid: int) -> None:
+    """Заполняет читаемые названия каналов в JSON порогов (в т.ч. старые записи)."""
+    ga = get_ga(gid)
+    if not ga:
+        return
+    raw = ga.get("sub_targets_json") or ""
+    if not raw:
+        return
+    try:
+        targets = json.loads(raw)
+        if not isinstance(targets, dict):
+            return
+    except Exception:
+        log.exception("Некорректный sub_targets_json у розыгрыша #%s", gid)
+        return
+
+    changed = False
+    for channel, info in targets.items():
+        if not isinstance(info, dict):
+            info = {"target_count": info}
+            targets[channel] = info
+            changed = True
+        if info.get("display"):
+            continue
+        try:
+            chat = await bot.get_chat(channel)
+            display = f"@{chat.username}" if chat.username else (chat.title or str(channel))
+        except Exception:
+            display = str(channel)
+        info["display"] = display
+        changed = True
+
+    if changed:
+        db.execute(
+            "UPDATE giveaways SET sub_targets_json=? WHERE id=?",
+            (json.dumps(targets, ensure_ascii=False), gid)
+        )
+        db.commit()
+
+
 async def publish(bot: Bot, gid: int):
     # Атомарный захват публикации, чтобы scheduler и мгновенная отправка не опубликовали дважды
     cur = db.execute("UPDATE giveaways SET status='publishing' WHERE id=? AND status='scheduled'", (gid,))
@@ -300,6 +343,8 @@ async def publish(bot: Bot, gid: int):
         if ch and ch not in all_target_channels:
             all_target_channels.append(ch)
 
+    await ensure_sub_target_displays(bot, gid)
+    ga = get_ga(gid) or ga
     preview = dict(ga)
     preview["status"] = "active"
 
@@ -809,7 +854,10 @@ async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address:
         return await send_func("✅ <b>Вы уже участвуете в этом розыгрыше!</b>\n\nЖелаем удачи!", back_kb)
 
     current_cnt = count_participants(gid)
-    if ga["max_participants"] and current_cnt >= ga["max_participants"]:
+    # Для конкурсов с целями по подписчикам автоматическое завершение
+    # по лимиту участников отключено. Организатор всё ещё может вручную
+    # завершить такой конкурс командой /finish <id>.
+    if ga["max_participants"] and current_cnt >= ga["max_participants"] and not ga.get("sub_targets_json"):
         await send_func("✅ <b>Вы успешно зарегистрировались!</b>\n\nЛимит участников набран, подводим итоги!", back_kb)
         await finish_timed(bot, gid)
         return
@@ -1022,7 +1070,13 @@ async def check_and_save_channel(m: Message, state: FSMContext, bot: Bot, channe
         except Exception:
             pass  # Если анонимный админ, пропускаем
 
-        await state.update_data(channel_id=str(chat.id), channel_title=chat.title)
+        channel_display = f"@{chat.username}" if chat.username else (chat.title or str(chat.id))
+        await state.update_data(
+            channel_id=str(chat.id),
+            channel_title=chat.title,
+            channel_username=chat.username or "",
+            channel_display=channel_display
+        )
     except Exception as e:
         return await m.answer(f"❌ Не удалось получить доступ к каналу: <code>{html.escape(str(e))}</code>\n\n"
                               f"Убедитесь, что канал существует, имя указано правильно и бот добавлен туда как администратор.")
@@ -1078,6 +1132,10 @@ async def extra_channels_input(m: Message, state: FSMContext, bot: Bot):
                     reply_markup=kb([("➡️ Пропустить (без этого канала)", "extra:none")])
                 )
             valid_channels.append(ch)
+            extra_channel_labels[ch] = (
+                f"@{chat_obj.username}" if chat_obj.username
+                else (chat_obj.title or ch)
+            )
         except Exception as e:
             return await m.answer(
                 f"❌ Не удалось получить доступ к каналу <code>{html.escape(ch)}</code>: {html.escape(str(e))}\n\n"
@@ -1089,7 +1147,10 @@ async def extra_channels_input(m: Message, state: FSMContext, bot: Bot):
         return await m.answer("Укажите хотя бы один @username канала или нажмите «Пропустить».")
         
     extra_str = ",".join(valid_channels)
-    await state.update_data(extra_channels=extra_str)
+    await state.update_data(
+        extra_channels=extra_str,
+        extra_channel_labels=extra_channel_labels
+    )
     await state.set_state(New.kind)
     await m.answer(
         f"✅ Дополнительные каналы спонсоров добавлены: <b>{html.escape(' '.join(valid_channels))}</b>\n\n"
@@ -1172,7 +1233,16 @@ async def set_winners(m: Message, state: FSMContext):
             if ch not in all_channels:
                 all_channels.append(ch)
     
-    await state.update_data(sub_targets_channels=all_channels, sub_targets_idx=0, sub_targets_map={})
+    labels = {}
+    if d.get("channel_id"):
+        labels[str(d["channel_id"])] = d.get("channel_display") or d.get("channel_title") or str(d["channel_id"])
+    labels.update(d.get("extra_channel_labels") or {})
+    await state.update_data(
+        sub_targets_channels=all_channels,
+        sub_targets_labels=labels,
+        sub_targets_idx=0,
+        sub_targets_map={}
+    )
     await ask_sub_target_step(m, state)
 
 
@@ -1191,9 +1261,11 @@ async def ask_sub_target_step(m: Message, state: FSMContext):
         return await ask_max_participants(m, state)
         
     current_ch = chs[idx]
+    labels = d.get("sub_targets_labels", {})
+    current_label = labels.get(str(current_ch), str(current_ch))
     await state.set_state(New.sub_targets)
     await m.answer(
-        f"👥 <b>Необходимое количество подписчиков для итогов в {html.escape(str(current_ch))}</b>\n\n"
+        f"👥 <b>Необходимое количество подписчиков для итогов в {html.escape(str(current_label))}</b>\n\n"
         f"При достижении какого общего количества подписчиков в этом канале бот должен автоматически выбрать победителей и опубликовать итоги?\n\n"
         f"• Отправьте <b>общее количество подписчиков</b> (например, <code>1000</code> или <code>5000</code>)\n"
         f"• Или нажмите кнопку, чтобы пропустить:",
@@ -1340,13 +1412,18 @@ async def show_preview(m: Message, state: FSMContext):
     
     st_map = d.get("sub_targets_map", {})
     st_data = {}
+    labels = d.get("sub_targets_labels", {})
     for ch, target in st_map.items():
-        st_data[ch] = {"target_count": target, "reached": False}
-    st_json = json.dumps(st_data) if st_data else ""
+        st_data[ch] = {
+            "target_count": target,
+            "reached": False,
+            "display": labels.get(str(ch), str(ch))
+        }
+    st_json = json.dumps(st_data, ensure_ascii=False) if st_data else ""
     
     fake = {"id": 0, "kind": d["kind"], "text": d["text"], "winners_cnt": d["winners"],
             "max_participants": d.get("max_participants"),
-            "end_at": d["end_at"], "status": "active", "button": d["button"],
+            "end_at": d.get("end_at"), "status": "active", "button": d["button"],
             "sub_targets_json": st_json}
     cap = "👀 <b>Так будет выглядеть пост:</b>\n\n" + post_caption(fake)
     when = "сразу" if d["post_at"] <= now_ts() + 5 else fmt_ts(d["post_at"])
@@ -1360,8 +1437,10 @@ async def show_preview(m: Message, state: FSMContext):
     if st_map:
         cap += "\n— завершение: <b>только после достижения всех заданных порогов подписчиков</b>"
         cap += "\n— необходимое количество подписчиков для итогов:"
+        labels = d.get("sub_targets_labels", {})
         for ch, target_count in st_map.items():
-            cap += f"\n  • {html.escape(str(ch))}:  {target_count} подписчиков"
+            display_name = labels.get(str(ch), str(ch))
+            cap += f"\n  • {html.escape(str(display_name))}:  {target_count} подписчиков"
     cap += f"\n— публикация: {when}"
     markup = kb([("✅ Опубликовать / запланировать", "ok")], [("❌ Отмена", "no")])
     if d["photo"]:
@@ -1386,15 +1465,20 @@ async def confirm_ok(cb: CallbackQuery, state: FSMContext, bot: Bot):
     
     st_map = d.get("sub_targets_map", {})
     st_data = {}
+    labels = d.get("sub_targets_labels", {})
     for ch, target in st_map.items():
-        st_data[ch] = {"target_count": target, "reached": False}
-    st_json = json.dumps(st_data) if st_data else ""
+        st_data[ch] = {
+            "target_count": target,
+            "reached": False,
+            "display": labels.get(str(ch), str(ch))
+        }
+    st_json = json.dumps(st_data, ensure_ascii=False) if st_data else ""
     
     try:
         cur = db.execute(
             "INSERT INTO giveaways (channel_id,kind,text,photo,button,winners_cnt,max_participants,post_at,end_at,status,created_by,extra_channels,sub_targets_json) "
             "VALUES (?,?,?,?,?,?,?,?,?, 'scheduled', ?, ?, ?)",
-            (d["channel_id"], d["kind"], d["text"], d["photo"], d["button"], d["winners"], d.get("max_participants"), d["post_at"], d["end_at"],
+            (d["channel_id"], d["kind"], d["text"], d["photo"], d["button"], d["winners"], d.get("max_participants"), d["post_at"], d.get("end_at"),
              cb.from_user.id, d.get("extra_channels", ""), st_json))
         db.commit()
     except Exception as e:
@@ -1564,6 +1648,37 @@ async def handle_webapp_page(request):
             return uuid;
         }}
 
+        function renderSafeTelegramHtml(target, source) {{
+            // Разрешаем только безопасные теги форматирования и ссылки Telegram.
+            const parsed = new DOMParser().parseFromString(String(source || ''), 'text/html');
+            const allowedTags = new Set(['B', 'STRONG', 'I', 'EM', 'U', 'S', 'A', 'CODE']);
+            function copySafe(node, parent) {{
+                if (node.nodeType === Node.TEXT_NODE) {{
+                    parent.appendChild(document.createTextNode(node.nodeValue || ''));
+                    return;
+                }}
+                if (node.nodeType !== Node.ELEMENT_NODE) return;
+                const tag = node.tagName.toUpperCase();
+                if (!allowedTags.has(tag)) {{
+                    node.childNodes.forEach(child => copySafe(child, parent));
+                    return;
+                }}
+                const clean = document.createElement(tag.toLowerCase());
+                if (tag === 'A') {{
+                    const href = node.getAttribute('href') || '';
+                    if (/^(https:\\/\\/|tg:\\/\\/user\\?id=\\d+$)/i.test(href)) {{
+                        clean.setAttribute('href', href);
+                        clean.setAttribute('target', '_blank');
+                        clean.setAttribute('rel', 'noopener noreferrer');
+                    }}
+                }}
+                node.childNodes.forEach(child => copySafe(child, clean));
+                parent.appendChild(clean);
+            }}
+            target.replaceChildren();
+            parsed.body.childNodes.forEach(node => copySafe(node, target));
+        }}
+
         async function registerParticipation() {{
             const status = document.getElementById('status');
             const spinner = document.getElementById('spinner');
@@ -1579,7 +1694,12 @@ async def handle_webapp_page(request):
                         device_id: getOrCreateDeviceUUID()
                     }})
                 }});
-                const data = await response.json();
+                let data;
+                try {{
+                    data = await response.json();
+                }} catch (parseError) {{
+                    data = {{message: 'Сервер вернул некорректный ответ. Закройте окно и попробуйте ещё раз.'}};
+                }}
                 spinner.style.display = 'none';
                 if (data.channels && data.channels.length) {{
                     status.textContent = 'Вы не подписаны на этот канал:';
@@ -1592,7 +1712,7 @@ async def handle_webapp_page(request):
                         actionBtns.appendChild(link);
                     }});
                 }} else {{
-                    status.textContent = data.message || 'Не удалось обработать участие.';
+                    renderSafeTelegramHtml(status, data.message || 'Не удалось обработать участие.');
                 }}
                 closeBtn.style.display = 'inline-block';
             }} catch (e) {{
