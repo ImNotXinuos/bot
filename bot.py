@@ -38,6 +38,8 @@ from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
+    MenuButtonWebApp,
+    WebAppInfo,
     BufferedInputFile,
     CallbackQuery,
     InlineKeyboardButton,
@@ -1767,11 +1769,129 @@ async def handle_webapp_join(request: web.Request):
     )
     return web.json_response(result)
 
+
+def authenticate_webapp_request(request: web.Request):
+    validated = validate_webapp_init_data(request.headers.get("X-Telegram-Init-Data", ""), BOT_TOKEN)
+    if not validated or not isinstance(validated.get("user"), dict):
+        return None
+    try:
+        auth_date = int(validated.get("auth_date", "0"))
+        if auth_date <= 0 or abs(now_ts() - auth_date) > 86400:
+            return None
+        u = validated["user"]
+        return {"id": int(u["id"]), "first_name": str(u.get("first_name", ""))[:128],
+                "last_name": str(u.get("last_name", ""))[:128], "username": str(u.get("username", ""))[:64]}
+    except Exception:
+        return None
+
+def serialize_giveaway(row):
+    gid = int(row["id"])
+    channel = str(row.get("channel_id") or "")
+    return {"id": gid, "channel_id": channel, "channel_title": channel,
+            "text_preview": re.sub(r"<[^>]*>", "", str(row.get("text") or ""))[:110],
+            "status": row.get("status"), "kind": row.get("kind"),
+            "winners_cnt": int(row.get("winners_cnt") or 1), "participants": count_participants(gid),
+            "created_at": fmt_ts(int(row.get("post_at") or row.get("end_at") or now_ts()))}
+
+async def handle_webapp_dashboard(request: web.Request):
+    user = authenticate_webapp_request(request)
+    if not user:
+        return web.json_response({"message": "Сессия Telegram недействительна. Закрой и заново открой Web App."}, status=403)
+    rows = db.execute("SELECT * FROM giveaways WHERE created_by=? ORDER BY id DESC LIMIT 100", (user["id"],)).fetchall()
+    return web.json_response({"user": user, "giveaways": [serialize_giveaway(r) for r in rows]})
+
+async def handle_webapp_create_giveaway(request: web.Request):
+    if GLOBAL_BOT_INSTANCE is None:
+        return web.json_response({"message": "Бот ещё запускается. Попробуй позже."}, status=503)
+    user = authenticate_webapp_request(request)
+    if not user:
+        return web.json_response({"message": "Сессия Telegram недействительна. Перезапусти Web App."}, status=403)
+    try:
+        p = await request.json()
+        channel_ref, body = str(p.get("channel", "")).strip(), str(p.get("text", "")).strip()
+        kind, button = str(p.get("kind", "normal")), str(p.get("button", "🎁 Участвовать")).strip()[:40] or "🎁 Участвовать"
+        winners = int(p.get("winners", 1))
+        max_raw = str(p.get("max_participants", "")).strip()
+        max_participants = int(max_raw) if max_raw else None
+        end_raw = str(p.get("end_at", "")).strip()
+    except Exception:
+        return web.json_response({"message": "Проверь поля формы и попробуй ещё раз."}, status=400)
+    if not channel_ref or not body:
+        return web.json_response({"message": "Укажи канал и текст публикации."}, status=400)
+    if kind not in ("quick", "normal") or not 1 <= winners <= 100:
+        return web.json_response({"message": "Проверь тип конкурса и число победителей (1–100)."}, status=400)
+    if max_participants is not None and (max_participants < winners or max_participants > 10000000):
+        return web.json_response({"message": "Лимит участников не может быть меньше числа победителей."}, status=400)
+    if kind == "quick":
+        winners, max_participants = 1, 1
+    end_at = None
+    if end_raw:
+        try:
+            dt = datetime.fromisoformat(end_raw)
+            if dt.tzinfo is None: dt = dt.replace(tzinfo=TZ)
+            end_at = int(dt.timestamp())
+            if end_at <= now_ts(): raise ValueError()
+        except Exception:
+            return web.json_response({"message": "Укажи корректную будущую дату итогов."}, status=400)
+    try:
+        normalized = channel_ref
+        if "/" in normalized and not normalized.startswith("@") and not normalized.startswith("-"):
+            normalized = "@" + normalized.rstrip("/").split("/")[-1]
+        if not normalized.startswith("@") and not normalized.startswith("-"): normalized = "@" + normalized
+        chat = await GLOBAL_BOT_INSTANCE.get_chat(normalized)
+        me = await GLOBAL_BOT_INSTANCE.get_me()
+        bm = await GLOBAL_BOT_INSTANCE.get_chat_member(chat.id, me.id)
+        if bm.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
+            return web.json_response({"message": "Сначала добавь бота администратором выбранного канала."}, status=400)
+        um = await GLOBAL_BOT_INSTANCE.get_chat_member(chat.id, user["id"])
+        if um.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
+            return web.json_response({"message": "Твой аккаунт не является администратором этого канала."}, status=403)
+    except Exception as e:
+        log.info("WebApp channel validation failed for user %s: %s", user["id"], e)
+        return web.json_response({"message": "Не удалось проверить канал. Проверь ссылку и права администратора."}, status=400)
+    try:
+        cur = db.execute("INSERT INTO giveaways (channel_id,kind,text,photo,button,winners_cnt,max_participants,post_at,end_at,status,created_by,extra_channels,sub_targets_json) VALUES (?,?,?,?,?,?,?,?,?, 'scheduled', ?, '', '')",
+            (str(chat.id), kind, body, None, button, winners, max_participants, now_ts(), end_at, user["id"]))
+        db.commit()
+        gid = int(cur.lastrowid)
+    except Exception:
+        db.rollback()
+        log.exception("WebApp: failed to create giveaway")
+        return web.json_response({"message": "Не удалось сохранить конкурс в базе."}, status=500)
+    try:
+        await publish(GLOBAL_BOT_INSTANCE, gid)
+        return web.json_response({"ok": True, "id": gid, "message": f"Конкурс #{gid} опубликован в канале."})
+    except Exception:
+        log.exception("WebApp: failed to publish giveaway #%s", gid)
+        db.execute("UPDATE giveaways SET status='cancelled' WHERE id=?", (gid,))
+        db.commit()
+        return web.json_response({"message": "Конкурс сохранён, но публикация не удалась. Проверь права бота на публикацию."}, status=502)
+
+async def handle_webapp_giveaway_detail(request: web.Request):
+    user = authenticate_webapp_request(request)
+    if not user:
+        return web.json_response({"message": "Сессия Telegram недействительна."}, status=403)
+    try: gid = int(request.match_info["gid"])
+    except Exception: return web.json_response({"message": "Некорректный ID конкурса."}, status=400)
+    ga = db.execute("SELECT * FROM giveaways WHERE id=? AND created_by=?", (gid, user["id"])).fetchone()
+    if not ga: return web.json_response({"message": "Конкурс не найден или нет доступа."}, status=404)
+    people = db.execute("SELECT user_id,name,is_winner,joined_at FROM participants WHERE giveaway_id=? ORDER BY joined_at", (gid,)).fetchall()
+    return web.json_response({"giveaway": serialize_giveaway(ga), "participants": [
+        {"user_id": int(p["user_id"]), "name": p.get("name") or "", "is_winner": bool(p.get("is_winner")), "joined_at": int(p.get("joined_at") or 0)} for p in people]})
+
+
+async def handle_cosmic_webapp(request: web.Request):
+    return web.FileResponse(os.path.join(os.path.dirname(__file__), "webapp.html"))
+
 async def start_web_server():
     app = web.Application()
     app.router.add_get("/", handle_ping)
     app.router.add_get("/health", handle_ping)
     app.router.add_get("/webapp", handle_webapp_page)
+    app.router.add_get("/app", handle_cosmic_webapp)
+    app.router.add_get("/api/dashboard", handle_webapp_dashboard)
+    app.router.add_post("/api/giveaways", handle_webapp_create_giveaway)
+    app.router.add_get("/api/giveaways/{gid}", handle_webapp_giveaway_detail)
     app.router.add_post("/api/join", handle_webapp_join)
     runner = web.AppRunner(app)
     await runner.setup()
@@ -1787,6 +1907,12 @@ async def main():
     GLOBAL_BOT_INSTANCE = bot
     me = await bot.get_me()
     BOT_USERNAME = me.username or ""
+    webapp_url = os.getenv("WEBAPP_URL", "https://konkurs-bot-gmu9.onrender.com/app").strip()
+    try:
+        await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(text="Открыть панель", web_app=WebAppInfo(url=webapp_url)))
+        log.info("Telegram Web App menu button configured: %s", webapp_url)
+    except Exception:
+        log.exception("Не удалось настроить кнопку Web App в меню бота")
     dp = Dispatcher()
     dp.include_router(router)
     runner = await start_web_server()
