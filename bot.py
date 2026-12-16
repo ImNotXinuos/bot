@@ -1780,7 +1780,7 @@ def authenticate_webapp_request(request: web.Request):
             return None
         u = validated["user"]
         return {"id": int(u["id"]), "first_name": str(u.get("first_name", ""))[:128],
-                "last_name": str(u.get("last_name", ""))[:128], "username": str(u.get("username", ""))[:64]}
+                "last_name": str(u.get("last_name", ""))[:128], "username": str(u.get("username", ""))[:64], "photo_url": str(u.get("photo_url", ""))[:2048]}
     except Exception:
         return None
 
