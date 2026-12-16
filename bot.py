@@ -237,7 +237,7 @@ def winners_report(gid: int) -> str:
 def post_caption(ga) -> str:
     body = ga["text"] or ""
     # Не показываем служебную строку о времени для отписания ни в одном типе конкурса.
-    body = re.sub(r"(?im)^[^\\n]*время\\s+для\\s+отписания[^\\n]*(?:\\n|$)", "", body).strip()
+    body = re.sub(r"(?im)^([^\n])*время\s+для\s+отписания[^\n]*(?:\n|$)", "", body).strip()
     if ga["kind"] == "quick":
         body += "\n\n⚡ <b>Быстрый розыгрыш:</b> побеждает первый, кто нажмёт кнопку!"
     else:
