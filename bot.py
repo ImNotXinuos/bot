@@ -17,7 +17,6 @@ Telegram-бот для розыгрышей в любом канале (муль
   • Обычный розыгрыш (со счётчиком на кнопке).
   • Завершение по достижению нужного количества участников или по таймеру.
   • Автоматический выбор победителей, редактирование поста и рассылка уведомлений.
-  • Встроенный веб-сервер для бесплатного тарифа Render (Web Service).
 """
 
 import asyncio
@@ -42,6 +41,7 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
+    MenuButtonDefault,
 )
 try:
     from dotenv import load_dotenv
@@ -1503,6 +1503,8 @@ async def main():
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     me = await bot.get_me()
     BOT_USERNAME = me.username or ""
+    # Сбрасываем старую кнопку Web App в меню Telegram.
+    await bot.set_chat_menu_button(menu_button=MenuButtonDefault())
     dp = Dispatcher()
     dp.include_router(router)
     scheduler_task = asyncio.create_task(scheduler(bot))
