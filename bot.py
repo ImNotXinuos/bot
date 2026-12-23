@@ -463,20 +463,12 @@ async def publish_results_post(bot: Bot, gid: int):
         title = "🏆 Победитель" if len(ws) == 1 else "🏆 Победители"
         winners_list = "\n".join(f"{i}. {mention(w['user_id'], w['name'])}" for i, w in enumerate(ws, 1))
         
-        # Индивидуальная концовка только для каналов владельца:
-        # Для быстрых конкурсов — 2 минуты, для обычных конкурсов — 15 минут
-        if is_owner_giveaway:
-            deadline = "2 минуты" if ga.get("kind") == "quick" else "15 минут"
-            footer = f"\n\nВремя на отписку для получения скина {deadline}, писать сюда - @tokyonahelper"
-        else:
-            footer = ""
-        
+
         results_text = (
             f"🎉 <b>Итоги розыгрыша!</b>\n\n"
             f"Конкурс завершён. Всего участников: <b>{len(users)}</b>.\n\n"
             f"<b>{title}:</b>\n{winners_list}\n\n"
             f"Поздравляем победителей! 🥳"
-            f"{footer}"
         )
     else:
         results_text = (
