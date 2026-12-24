@@ -495,8 +495,7 @@ async def web_action(request):
     if action == "finish":
         if ga["status"] != "active":
             raise web.HTTPConflict(text="Можно завершить только активный конкурс")
-        if ga.get("sub_targets_json"):
-            raise web.HTTPConflict(text="Этот конкурс завершается по порогам подписчиков")
+        # Ручное завершение доступно и для конкурсов с порогами подписчиков.
         await finish_timed(bot, gid)
         return web.json_response({"ok": True, "message": "Итоги подведены"})
     if action == "reroll":
