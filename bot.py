@@ -105,6 +105,11 @@ CREATE TABLE IF NOT EXISTS participants (
     is_winner   INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (giveaway_id, user_id)
 );
+CREATE TABLE IF NOT EXISTS reroll_exclusions (
+    giveaway_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    PRIMARY KEY (giveaway_id, user_id)
+);
 """)
 db.commit()
 
@@ -590,6 +595,104 @@ async def finish_timed(bot: Bot, gid: int):
             pass
 
 
+async def reroll_winners(bot: Bot, gid: int) -> tuple[bool, str, list[int]]:
+    """Выбирает новых победителей, исключая всех победителей предыдущих попыток."""
+    ga = get_ga(gid)
+    if not ga:
+        return False, "Розыгрыш не найден.", []
+    if ga["status"] not in ("finished", "results_pending"):
+        return False, "Повторный розыгрыш доступен только после подведения итогов.", []
+
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        current = db.execute(
+            "SELECT user_id FROM participants WHERE giveaway_id=? AND is_winner=1",
+            (gid,)
+        ).fetchall()
+        if not current:
+            db.rollback()
+            return False, "В этом розыгрыше нет победителей, которых можно заменить.", []
+
+        db.executemany(
+            "INSERT OR IGNORE INTO reroll_exclusions (giveaway_id, user_id) VALUES (?, ?)",
+            [(gid, row["user_id"]) for row in current]
+        )
+        candidates = db.execute(
+            """SELECT user_id FROM participants
+               WHERE giveaway_id=?
+                 AND user_id NOT IN (
+                     SELECT user_id FROM reroll_exclusions WHERE giveaway_id=?
+                 )
+               ORDER BY RANDOM() LIMIT ?""",
+            (gid, gid, len(current))
+        ).fetchall()
+        if not candidates:
+            db.rollback()
+            return False, "Больше нет участников для выбора: остальные уже были победителями.", []
+
+        chosen = [row["user_id"] for row in candidates]
+        db.execute("UPDATE participants SET is_winner=0 WHERE giveaway_id=?", (gid,))
+        db.executemany(
+            "UPDATE participants SET is_winner=1 WHERE giveaway_id=? AND user_id=?",
+            [(gid, uid) for uid in chosen]
+        )
+        db.executemany(
+            "INSERT OR IGNORE INTO reroll_exclusions (giveaway_id, user_id) VALUES (?, ?)",
+            [(gid, uid) for uid in chosen]
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    channels = [ga["channel_id"] or DEFAULT_CHANNEL_ID]
+    for ch in parse_channels(ga.get("extra_channels") or ""):
+        if ch not in channels:
+            channels.append(ch)
+    channels = [ch for ch in channels if ch]
+    names = db.execute(
+        "SELECT user_id, name FROM participants WHERE giveaway_id=? AND is_winner=1 ORDER BY joined_at",
+        (gid,)
+    ).fetchall()
+    winner_lines = "\n".join(
+        f"{i}. {mention(row['user_id'], row['name'])}" for i, row in enumerate(names, 1)
+    )
+    text = (
+        f"🔄 <b>Повторный розыгрыш #{gid}</b>\n\n"
+        "Предыдущие победители исключены из повторного выбора.\n\n"
+        f"<b>Новые победители:</b>\n{winner_lines}\n\n"
+        "Поздравляем! 🎉"
+    )
+    try:
+        post_messages = json.loads(ga.get("post_messages") or "{}")
+    except Exception:
+        post_messages = {}
+    sent_count = 0
+    for channel in channels:
+        try:
+            reply_to = post_messages.get(str(channel))
+            if not reply_to and str(channel) == str(ga["channel_id"]):
+                reply_to = ga.get("message_id")
+            await bot.send_message(
+                channel, text,
+                reply_to_message_id=reply_to,
+                allow_sending_without_reply=True
+            )
+            sent_count += 1
+        except Exception as exc:
+            log.error("Не удалось опубликовать повторный розыгрыш #%s в %s: %s", gid, channel, exc)
+
+    for uid in chosen:
+        try:
+            await bot.send_message(uid, f"🎉 Вас выбрали новым победителем в повторном розыгрыше #{gid}! Организаторы свяжутся с вами.")
+        except Exception:
+            pass
+
+    if sent_count:
+        return True, f"Новые победители выбраны и опубликованы в {sent_count} канале(ах).", chosen
+    return True, "Новые победители выбраны, но опубликовать сообщение в каналах не удалось. Проверьте права бота.", chosen
+
+
 async def _check_one_channel_target(bot: Bot, gid: int, channel: str, info: dict):
     """Проверяет один канал. Возвращает (channel, достигнут ли порог, обновлённая info)."""
     target_count = info.get("target_count")
@@ -988,6 +1091,27 @@ async def finish_cmd(m: Message, bot: Bot, state: FSMContext):
         return await m.answer(f"Розыгрыш #{gid} не активен (статус: {ga['status']}).")
     await finish_timed(bot, gid)
     await m.answer(f"🏁 Итоги розыгрыша #{gid} подведены досрочно.")
+
+
+@router.message(Command("reroll"))
+async def reroll_cmd(m: Message, bot: Bot, state: FSMContext):
+    await state.clear()
+    uid = m.from_user.id
+    try:
+        gid = int(m.text.split()[1])
+    except (IndexError, ValueError):
+        return await m.answer("Пример: /reroll 3\\nКоманда выбирает новых победителей завершённого розыгрыша.")
+    ga = get_ga(gid)
+    if not ga:
+        return await m.answer("Розыгрыш с таким номером не найден.")
+    if ga["created_by"] and ga["created_by"] != uid and uid != OWNER_ID:
+        return await m.answer("Повторный розыгрыш может запустить только создатель конкурса или владелец бота.")
+    try:
+        ok, message, chosen = await reroll_winners(bot, gid)
+    except Exception as exc:
+        log.exception("Ошибка повторного розыгрыша #%s", gid)
+        return await m.answer(f"❗ Не удалось выполнить повторный розыгрыш: {html.escape(str(exc))}")
+    await m.answer(("✅ " if ok else "⚠️ ") + html.escape(message))
 
 
 @router.message(Command("cancel"))
