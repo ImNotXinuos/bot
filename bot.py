@@ -182,6 +182,66 @@ async def web_action(request):
         return web.json_response({"ok": True, "message": "Конкурс отменён"})
     raise web.HTTPNotFound(text="Неизвестное действие")
 
+async def web_create_giveaway(request):
+    uid = int(request["tg_user"]["id"])
+    data = await request.json()
+    channel = str(data.get("channel_id") or "").strip()
+    body = str(data.get("text") or "").strip()
+    button = str(data.get("button") or "Участвовать").strip()[:40]
+    kind = str(data.get("kind") or "normal")
+    if not channel or not body:
+        raise web.HTTPBadRequest(text="Укажите канал и текст конкурса")
+    if kind not in ("normal", "quick"):
+        raise web.HTTPBadRequest(text="Неизвестный тип конкурса")
+    try:
+        winners = max(1, min(100, int(data.get("winners_cnt", 1))))
+        max_participants = int(data.get("max_participants") or 0) or None
+        if max_participants is not None and max_participants < 1:
+            raise ValueError()
+    except (TypeError, ValueError):
+        raise web.HTTPBadRequest(text="Проверьте количество победителей и лимит")
+    try:
+        member = await request.app["bot"].get_chat_member(channel, uid)
+        if member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
+            raise web.HTTPForbidden(text="Вы должны быть администратором указанного канала")
+        bot_member = await request.app["bot"].get_chat_member(channel, (await request.app["bot"].get_me()).id)
+        if bot_member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR) or not getattr(bot_member, "can_post_messages", False):
+            raise web.HTTPBadRequest(text="Добавьте бота администратором канала с правом публикации")
+    except web.HTTPException:
+        raise
+    except Exception:
+        raise web.HTTPBadRequest(text="Не удалось проверить канал. Укажите @username публичного канала и проверьте права бота")
+    end_at = None
+    if kind == "normal":
+        raw_end = str(data.get("end_at") or "").strip()
+        if raw_end:
+            try:
+                dt = datetime.fromisoformat(raw_end)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=TZ)
+                end_at = int(dt.timestamp())
+            except ValueError:
+                raise web.HTTPBadRequest(text="Некорректная дата завершения")
+        if not end_at or end_at <= now_ts():
+            raise web.HTTPBadRequest(text="Укажите дату итогов в будущем")
+    cur = db.execute(
+        "INSERT INTO giveaways(channel_id,kind,text,photo,button,winners_cnt,max_participants,post_at,end_at,status,created_by) VALUES(?,?,?,?,?,?,?,?,?,'scheduled',?)",
+        (channel, kind, body, str(data.get("photo") or "").strip() or None, button, winners,
+         max_participants, now_ts(), end_at, uid)
+    )
+    db.commit()
+    gid = cur.lastrowid
+    try:
+        await publish(request.app["bot"], gid)
+    except Exception as exc:
+        log.exception("Mini App publication failed for giveaway #%s", gid)
+        db.execute("UPDATE giveaways SET status='cancelled' WHERE id=? AND status='publishing'", (gid,))
+        db.commit()
+        raise web.HTTPBadRequest(text="Не удалось опубликовать конкурс: " + str(exc)[:300])
+    log_giveaway_event(gid, "published", "created from Mini App")
+    return web.json_response({"ok": True, "id": gid, "message": "Конкурс опубликован"})
+
+
 async def web_templates(request):
     uid = int(request["tg_user"]["id"])
     rows = db.execute("SELECT id,name,settings_json,created_at FROM giveaway_templates WHERE owner_id=? ORDER BY id DESC LIMIT 100", (uid,)).fetchall()
@@ -286,6 +346,7 @@ async def start_webapp(bot):
     app.router.add_get("/api/giveaways/{gid}/export", web_export)
     app.router.add_get("/api/giveaways/{gid}/events", web_events)
     app.router.add_post("/api/giveaways/{gid}/{action}", web_action)
+    app.router.add_post("/api/giveaways", web_create_giveaway)
     app.router.add_get("/api/templates", web_templates)
     app.router.add_post("/api/giveaways/{gid}/template", web_template_save)
     app.router.add_delete("/api/templates/{template_id}", web_template_delete)
