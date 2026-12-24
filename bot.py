@@ -635,8 +635,8 @@ async def web_create_giveaway(request):
                 end_at = int(dt.timestamp())
             except ValueError:
                 raise web.HTTPBadRequest(text="Некорректная дата завершения")
-        if not end_at or end_at <= now_ts():
-            raise web.HTTPBadRequest(text="Укажите дату итогов в будущем")
+        if end_at and end_at <= now_ts():
+            raise web.HTTPBadRequest(text="Дата итогов должна быть в будущем")
 
     raw_post = str(data.get("post_at") or "").strip()
     if raw_post:
@@ -666,14 +666,20 @@ async def web_create_giveaway(request):
             if not match or int(match.group(2)) < 1:
                 raise web.HTTPBadRequest(text="Пороги укажите в формате @channel=1000, @sponsor=500")
             target_channel, target_count = match.group(1), int(match.group(2))
-            if target_channel not in [channel] + extra_channels:
-                raise web.HTTPBadRequest(text=f"Канал {target_channel} должен быть основным или дополнительным")
             try:
                 chat = await bot.get_chat(target_channel)
+                allowed_ids = {str((await bot.get_chat(channel)).id)}
+                for extra in extra_channels:
+                    allowed_ids.add(str((await bot.get_chat(extra)).id))
             except Exception:
                 raise web.HTTPBadRequest(text=f"Не удалось получить канал порога {target_channel}")
+            if str(chat.id) not in allowed_ids:
+                raise web.HTTPBadRequest(text=f"Канал {target_channel} должен быть основным или дополнительным")
             targets[str(chat.id)] = {"target_count": target_count, "reached": False,
+                                     "channel_ref": target_channel,
                                      "display": ("@" + chat.username) if chat.username else (chat.title or target_channel)}
+    if kind == "normal" and not end_at and max_participants is None and not targets:
+        raise web.HTTPBadRequest(text="Укажите хотя бы одно условие завершения: время, лимит участников или порог подписчиков")
     if kind == "quick" and (end_at or targets):
         raise web.HTTPBadRequest(text="Быстрый конкурс не поддерживает таймер и пороги подписчиков")
 
