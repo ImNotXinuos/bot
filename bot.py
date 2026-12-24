@@ -367,7 +367,7 @@ async def web_edit_giveaway(request):
         raise web.HTTPBadRequest(text="У активного конкурса нельзя убрать изображение. Можно заменить его другим файлом.")
     # Проверяем дополнительные каналы до изменения базы.
     new_channels = []
-    for channel in re.split(r"[,\\s]+", extra_channels):
+    for channel in re.split(r"[,\s]+", extra_channels):
         channel = channel.strip()
         if channel and channel != str(ga["channel_id"]) and channel not in new_channels:
             new_channels.append(channel)
@@ -615,11 +615,11 @@ async def web_create_giveaway(request):
     targets = {}
     raw_targets = str(data.get("sub_targets") or "").strip()
     if raw_targets:
-        for entry in re.split(r"[,;\\n]+", raw_targets):
+        for entry in re.split(r"[,;\n]+", raw_targets):
             entry = entry.strip()
             if not entry:
                 continue
-            match = re.fullmatch(r"([^=\\s]+)\\s*=\\s*(\\d+)", entry)
+            match = re.fullmatch(r"([^=\s]+)\s*=\s*(\d+)", entry)
             if not match or int(match.group(2)) < 1:
                 raise web.HTTPBadRequest(text="Пороги укажите в формате @channel=1000, @sponsor=500")
             target_channel, target_count = match.group(1), int(match.group(2))
