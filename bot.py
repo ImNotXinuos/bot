@@ -1009,9 +1009,8 @@ HELP = """
 /повтор 3 — заново выбрать победителей розыгрыша №3
 /отмена 3 — отменить розыгрыш №3
 /стоп — остановить создание розыгрыша
-/мойid — показать ваш Telegram ID
 
-<b>Также работают старые английские названия:</b> /help, /new, /list, /finish, /reroll, /cancel, /myid"""
+<b>Также работают старые английские названия:</b> /help, /new, /list, /finish, /reroll, /cancel"""
 
 
 @router.message(Command("help", "pomosh", "помощь"))
@@ -1640,7 +1639,6 @@ async def main():
         BotCommand(command="povtor", description="Повторно выбрать победителей"),
         BotCommand(command="otmena", description="Отменить розыгрыш"),
         BotCommand(command="stop", description="Остановить создание розыгрыша"),
-        BotCommand(command="moiid", description="Показать мой Telegram ID"),
     ])
     dp = Dispatcher()
     dp.include_router(router)
