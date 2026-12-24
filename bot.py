@@ -408,13 +408,19 @@ async def web_edit_giveaway(request):
             if not match or int(match.group(2)) < 1:
                 raise web.HTTPBadRequest(text="Пороги укажите в формате @channel=1000")
             target_channel, target_count = match.group(1), int(match.group(2))
-            if target_channel not in [str(ga["channel_id"])] + new_channels:
-                raise web.HTTPBadRequest(text=f"Канал {target_channel} должен быть основным или дополнительным")
             try:
                 chat = await bot.get_chat(target_channel)
+                allowed_ids = {str(ga["channel_id"])}
+                main_chat = await bot.get_chat(ga["channel_id"])
+                allowed_ids.add(str(main_chat.id))
+                for extra in new_channels:
+                    allowed_ids.add(str((await bot.get_chat(extra)).id))
             except Exception:
                 raise web.HTTPBadRequest(text=f"Не удалось получить канал порога {target_channel}")
+            if str(chat.id) not in allowed_ids:
+                raise web.HTTPBadRequest(text=f"Канал {target_channel} должен быть основным или дополнительным")
             targets[str(chat.id)] = {"target_count": target_count, "reached": False,
+                                     "channel_ref": target_channel,
                                      "display": ("@" + chat.username) if chat.username else (chat.title or target_channel)}
     elif ga.get("sub_targets_json") and not raw_targets:
         targets = {}
