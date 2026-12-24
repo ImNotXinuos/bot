@@ -938,7 +938,7 @@ async def publish_results_post(bot: Bot, gid: int):
 
 
 async def complete_claim_flow(bot: Bot, gid: int):
-    """Публикует итоги только после подтверждения всех текущих победителей."""
+    """Закрывает подтверждения; итоги публикуются в момент завершения конкурса."""
     pending = db.execute(
         "SELECT COUNT(*) AS c FROM winner_claims WHERE giveaway_id=? AND status='pending'",
         (gid,)
@@ -948,14 +948,9 @@ async def complete_claim_flow(bot: Bot, gid: int):
     ga = get_ga(gid)
     if not ga or ga["status"] not in ("claim_pending", "finished", "results_pending"):
         return False
-    if ga["status"] == "claim_pending":
-        db.execute("UPDATE giveaways SET status='finished' WHERE id=?", (gid,))
-        db.commit()
-        log_giveaway_event(gid, "claims_completed", "all_winners_confirmed_or_replaced")
-    if not await publish_results_post(bot, gid):
-        db.execute("UPDATE giveaways SET status='results_pending' WHERE id=?", (gid,))
-        db.commit()
-        return False
+    db.execute("UPDATE giveaways SET status='finished' WHERE id=?", (gid,))
+    db.commit()
+    log_giveaway_event(gid, "claims_completed", "all_winners_confirmed_or_replaced")
     return True
 
 
@@ -1004,11 +999,15 @@ async def finish_timed(bot: Bot, gid: int):
                     uid,
                     f"🎉 Поздравляем! Вы победили в розыгрыше #{gid}.\n"
                     f"Подтвердите получение приза в течение {claim_minutes} мин. "
-                    "Пока все победители не подтвердят участие, окончательные итоги не будут опубликованы.",
+                    "Итоги конкурса уже опубликованы; если вы не подтвердите получение, будет выбран следующий участник.",
                     reply_markup=claim_kb
                 )
             except Exception:
                 log.exception("Не удалось уведомить победителя %s розыгрыша #%s", uid, gid)
+        # Публикуем итоги сразу по наступлении времени завершения.
+        if not await publish_results_post(bot, gid):
+            db.execute("UPDATE giveaways SET status='results_pending' WHERE id=?", (gid,))
+            db.commit()
         return
 
     # Если подтверждение выключено или победителей нет — публикуем сразу.
@@ -1236,7 +1235,14 @@ async def scheduler(bot: Bot):
         ).fetchall():
             try:
                 if await publish_results_post(bot, ga["id"]):
-                    db.execute("UPDATE giveaways SET status='finished' WHERE id=?", (ga["id"],))
+                    pending_claims = db.execute(
+                        "SELECT COUNT(*) AS c FROM winner_claims WHERE giveaway_id=? AND status='pending'",
+                        (ga["id"],)
+                    ).fetchone()["c"]
+                    db.execute(
+                        "UPDATE giveaways SET status=? WHERE id=?",
+                        ("claim_pending" if pending_claims else "finished", ga["id"])
+                    )
                     db.commit()
             except Exception:
                 log.exception("Не удалось повторить отправку итогов #%s", ga["id"])
@@ -1258,7 +1264,7 @@ async def winner_claim_callback(cb: CallbackQuery, bot: Bot):
     if action != "yes":
         return await cb.answer()
     ga = get_ga(gid)
-    if not ga or ga["status"] != "claim_pending":
+    if not ga or ga["status"] not in ("claim_pending", "results_pending"):
         return await cb.answer("Подтверждение по этому конкурсу уже закрыто.", show_alert=True)
     row = db.execute(
         "SELECT status,due_at FROM winner_claims WHERE giveaway_id=? AND user_id=?",
