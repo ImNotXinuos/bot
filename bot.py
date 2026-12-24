@@ -61,8 +61,7 @@ except Exception:
 CHECK_SUBSCRIPTION = os.getenv("CHECK_SUBSCRIPTION", "true").lower() in ("1", "true", "yes")
 DB_PATH = os.getenv("DB_PATH", "giveaways.db").strip()
 BOT_USERNAME = ""  # сохраняется автоматически при старте бота
-DEFAULT_RESULTS_PHOTO = "https://iili.io/oztdSI9.jpg"
-RESULTS_PHOTO = os.getenv("RESULTS_PHOTO", "").strip() or DEFAULT_RESULTS_PHOTO
+RESULTS_PHOTO = "https://i.ibb.co/9kHBkcD7/IMG-20261224-023759.jpg"
 OWNER_ID_RAW = os.getenv("OWNER_ID", "8032155670").strip()
 OWNER_ID = int(OWNER_ID_RAW) if OWNER_ID_RAW.isdigit() else 8032155670  # Telegram ID владельца бота
 
