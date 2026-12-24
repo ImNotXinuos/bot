@@ -163,11 +163,35 @@ async def web_profile(request):
 async def web_giveaways(request):
     uid = int(request["tg_user"]["id"])
     rows = db.execute(
-        "SELECT g.id,g.channel_id,g.kind,g.text,g.button,g.winners_cnt,g.max_participants,g.end_at,g.status,g.created_by,"
-        "(SELECT COUNT(*) FROM participants p WHERE p.giveaway_id=g.id) AS participants_count "
+        "SELECT g.id,g.channel_id,g.kind,g.text,g.button,g.winners_cnt,g.max_participants,g.end_at,g.status,g.created_by,g.claim_minutes,"
+        "(SELECT COUNT(*) FROM participants p WHERE p.giveaway_id=g.id) AS participants_count,"
+        "(SELECT COUNT(*) FROM winner_claims wc WHERE wc.giveaway_id=g.id) AS claims_count "
         "FROM giveaways g WHERE g.created_by=? ORDER BY g.id DESC LIMIT 100", (uid,)
     ).fetchall()
     return web.json_response({"ok": True, "items": rows})
+
+
+async def web_giveaway_claims(request):
+    gid = int(request.match_info["gid"])
+    await web_owned_giveaway(request, gid)
+    rows = db.execute(
+        """SELECT wc.user_id,wc.status,wc.due_at,wc.created_at,
+                  COALESCE(p.name,'Участник') AS name,
+                  COALESCE(p.is_winner,0) AS is_current_winner
+           FROM winner_claims wc
+           LEFT JOIN participants p
+             ON p.giveaway_id=wc.giveaway_id AND p.user_id=wc.user_id
+           WHERE wc.giveaway_id=?
+           ORDER BY wc.created_at DESC,wc.user_id""",
+        (gid,)
+    ).fetchall()
+    now = now_ts()
+    items = []
+    for row in rows:
+        item = dict(row)
+        item["remaining_seconds"] = max(0, int(item["due_at"] or 0) - now) if item["status"] == "pending" else 0
+        items.append(item)
+    return web.json_response({"ok": True, "items": items})
 
 
 async def web_owned_giveaway(request, gid):
@@ -381,6 +405,7 @@ async def start_webapp(bot):
     app.router.add_get("/api/me", web_me)
     app.router.add_get("/api/profile", web_profile)
     app.router.add_get("/api/giveaways", web_giveaways)
+    app.router.add_get("/api/giveaways/{gid}/claims", web_giveaway_claims)
     app.router.add_get("/api/giveaways/{gid}/preview", web_preview)
     app.router.add_get("/api/giveaways/{gid}/export", web_export)
     app.router.add_get("/api/giveaways/{gid}/events", web_events)
