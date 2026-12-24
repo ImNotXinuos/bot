@@ -386,6 +386,31 @@ async def web_action(request):
         return web.json_response({"ok": True, "message": "Конкурс отменён"})
     raise web.HTTPNotFound(text="Неизвестное действие")
 
+async def web_check_channel(request):
+    uid = int(request["tg_user"]["id"])
+    data = await request.json()
+    channel = str(data.get("channel_id") or "").strip()
+    if not channel:
+        raise web.HTTPBadRequest(text="Сначала укажите канал")
+    bot = request.app["bot"]
+    try:
+        owner_member = await bot.get_chat_member(channel, uid)
+        if owner_member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
+            raise web.HTTPForbidden(text="Ваш аккаунт не является администратором этого канала")
+        bot_member = await bot.get_chat_member(channel, (await bot.get_me()).id)
+        if bot_member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
+            raise web.HTTPBadRequest(text="Бот не назначен администратором канала")
+        if not getattr(bot_member, "can_post_messages", False):
+            raise web.HTTPBadRequest(text="У бота нет права публиковать сообщения")
+        chat = await bot.get_chat(channel)
+        return web.json_response({"ok": True, "message": "Права проверены: бот и вы можете работать с каналом", "channel": chat.title or channel})
+    except web.HTTPException:
+        raise
+    except Exception as exc:
+        log.warning("Mini App channel preflight failed for user %s, channel %s: %s", uid, channel, exc)
+        raise web.HTTPBadRequest(text="Не удалось проверить канал. Проверьте @username и права бота.")
+
+
 async def web_create_giveaway(request):
     uid = int(request["tg_user"]["id"])
     data = await request.json()
@@ -559,6 +584,7 @@ async def start_webapp(bot):
     app.router.add_get("/api/giveaways/{gid}/export", web_export)
     app.router.add_get("/api/giveaways/{gid}/events", web_events)
     app.router.add_post("/api/giveaways/{gid}/{action}", web_action)
+    app.router.add_post("/api/check-channel", web_check_channel)
     app.router.add_post("/api/giveaways", web_create_giveaway)
     app.router.add_get("/api/templates", web_templates)
     app.router.add_post("/api/giveaways/{gid}/template", web_template_save)
