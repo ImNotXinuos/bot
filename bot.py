@@ -899,6 +899,28 @@ async def publish_results_post(bot: Bot, gid: int):
     return any_sent
 
 
+async def complete_claim_flow(bot: Bot, gid: int):
+    """Публикует итоги только после подтверждения всех текущих победителей."""
+    pending = db.execute(
+        "SELECT COUNT(*) AS c FROM winner_claims WHERE giveaway_id=? AND status='pending'",
+        (gid,)
+    ).fetchone()["c"]
+    if pending:
+        return False
+    ga = get_ga(gid)
+    if not ga or ga["status"] not in ("claim_pending", "finished", "results_pending"):
+        return False
+    if ga["status"] == "claim_pending":
+        db.execute("UPDATE giveaways SET status='finished' WHERE id=?", (gid,))
+        db.commit()
+        log_giveaway_event(gid, "claims_completed", "all_winners_confirmed_or_replaced")
+    if not await publish_results_post(bot, gid):
+        db.execute("UPDATE giveaways SET status='results_pending' WHERE id=?", (gid,))
+        db.commit()
+        return False
+    return True
+
+
 async def finish_timed(bot: Bot, gid: int):
     ga = get_ga(gid)
     if not ga or ga["status"] != "active":
@@ -906,44 +928,58 @@ async def finish_timed(bot: Bot, gid: int):
     users = db.execute("SELECT user_id FROM participants WHERE giveaway_id=?", (gid,)).fetchall()
     # Один базовый билет у каждого участника + один билет за каждого успешно приглашённого.
     weights = {
-        row["referrer_user_id"]: 0 for row in db.execute(
+        row["referrer_user_id"]: int(row["c"])
+        for row in db.execute(
             "SELECT referrer_user_id, COUNT(*) AS c FROM giveaway_referrals WHERE giveaway_id=? GROUP BY referrer_user_id",
             (gid,)
         ).fetchall()
     }
-    for row in db.execute(
-        "SELECT referrer_user_id, COUNT(*) AS c FROM giveaway_referrals WHERE giveaway_id=? GROUP BY referrer_user_id",
-        (gid,)
-    ).fetchall():
-        weights[row["referrer_user_id"]] = int(row["c"])
     pool = [row["user_id"] for row in users]
     chosen = []
     for _ in range(min(ga["winners_cnt"], len(pool))):
-        ticket_weights = [1 + weights.get(uid, 0) for uid in pool]
-        picked = random.choices(pool, weights=ticket_weights, k=1)[0]
+        picked = random.choices(pool, weights=[1 + weights.get(uid, 0) for uid in pool], k=1)[0]
         chosen.append(picked)
         pool.remove(picked)
-    for uid in chosen:
-        db.execute("UPDATE participants SET is_winner=1 WHERE giveaway_id=? AND user_id=?", (gid, uid))
-    db.execute("UPDATE giveaways SET status='finished' WHERE id=?", (gid,))
-    db.commit()
-    log_giveaway_event(gid, "finished", "winner_count=" + str(len(chosen)))
-    # Если Telegram недоступен, повторим отправку позже, не теряя выбранных победителей.
-    if not await publish_results_post(bot, gid):
-        db.execute("UPDATE giveaways SET status='results_pending' WHERE id=?", (gid,))
-        db.commit()
 
     claim_minutes = int(ga.get("claim_minutes") or 0)
     for uid in chosen:
+        db.execute("UPDATE participants SET is_winner=1 WHERE giveaway_id=? AND user_id=?", (gid, uid))
+        if claim_minutes > 0:
+            db.execute(
+                "INSERT OR REPLACE INTO winner_claims(giveaway_id,user_id,due_at,status,created_at) VALUES(?,?,?,'pending',?)",
+                (gid, uid, now_ts() + claim_minutes * 60, now_ts())
+            )
+    db.execute(
+        "UPDATE giveaways SET status=? WHERE id=?",
+        ("claim_pending" if claim_minutes > 0 and chosen else "finished", gid)
+    )
+    db.commit()
+    log_giveaway_event(gid, "finished", "winner_count=" + str(len(chosen)))
+
+    if claim_minutes > 0 and chosen:
+        for uid in chosen:
+            try:
+                claim_kb = InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(text="🎁 Подтвердить получение приза", callback_data=f"claim:{gid}:yes")
+                ]])
+                await bot.send_message(
+                    uid,
+                    f"🎉 Поздравляем! Вы победили в розыгрыше #{gid}.\n"
+                    f"Подтвердите получение приза в течение {claim_minutes} мин. "
+                    "Пока все победители не подтвердят участие, окончательные итоги не будут опубликованы.",
+                    reply_markup=claim_kb
+                )
+            except Exception:
+                log.exception("Не удалось уведомить победителя %s розыгрыша #%s", uid, gid)
+        return
+
+    # Если подтверждение выключено или победителей нет — публикуем сразу.
+    if not await publish_results_post(bot, gid):
+        db.execute("UPDATE giveaways SET status='results_pending' WHERE id=?", (gid,))
+        db.commit()
+    for uid in chosen:
         try:
-            if claim_minutes > 0:
-                due_at = now_ts() + claim_minutes * 60
-                db.execute("INSERT OR REPLACE INTO winner_claims(giveaway_id,user_id,due_at,status,created_at) VALUES(?,?,?,'pending',?)", (gid, uid, due_at, now_ts()))
-                db.commit()
-                claim_kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🎁 Подтвердить получение приза", callback_data=f"claim:{gid}:yes")]])
-                await bot.send_message(uid, f"🎉 Поздравляем! Вы победили в розыгрыше #{gid}.\nПодтвердите получение приза в течение {claim_minutes} мин. Если не подтвердите вовремя, будет выбран другой победитель.", reply_markup=claim_kb)
-            else:
-                await bot.send_message(uid, "🎉 Поздравляем! Вы победили в розыгрыше. С вами свяжутся организаторы.")
+            await bot.send_message(uid, "🎉 Поздравляем! Вы победили в розыгрыше. С вами свяжутся организаторы.")
         except Exception:
             log.exception("Не удалось уведомить победителя %s розыгрыша #%s", uid, gid)
 
@@ -1175,7 +1211,7 @@ async def scheduler(bot: Bot):
 router = Router()
 
 @router.callback_query(F.data.startswith("claim:"))
-async def winner_claim_callback(cb: CallbackQuery):
+async def winner_claim_callback(cb: CallbackQuery, bot: Bot):
     try:
         _, raw_gid, action = cb.data.split(":")
         gid = int(raw_gid)
@@ -1183,59 +1219,116 @@ async def winner_claim_callback(cb: CallbackQuery):
         return await cb.answer("Некорректная кнопка.", show_alert=True)
     if action != "yes":
         return await cb.answer()
-    row = db.execute("SELECT status,due_at FROM winner_claims WHERE giveaway_id=? AND user_id=?", (gid, cb.from_user.id)).fetchone()
+    ga = get_ga(gid)
+    if not ga or ga["status"] != "claim_pending":
+        return await cb.answer("Подтверждение по этому конкурсу уже закрыто.", show_alert=True)
+    row = db.execute(
+        "SELECT status,due_at FROM winner_claims WHERE giveaway_id=? AND user_id=?",
+        (gid, cb.from_user.id)
+    ).fetchone()
     if not row:
         return await cb.answer("Для вас нет подтверждения по этому конкурсу.", show_alert=True)
     if row["status"] == "confirmed":
         return await cb.answer("Получение приза уже подтверждено.")
     if row["status"] != "pending" or row["due_at"] < now_ts():
         return await cb.answer("Срок подтверждения истёк.", show_alert=True)
-    db.execute("UPDATE winner_claims SET status='confirmed' WHERE giveaway_id=? AND user_id=? AND status='pending'", (gid, cb.from_user.id))
+    db.execute(
+        "UPDATE winner_claims SET status='confirmed' WHERE giveaway_id=? AND user_id=? AND status='pending'",
+        (gid, cb.from_user.id)
+    )
     db.commit()
     await cb.message.edit_text(f"✅ Получение приза по конкурсу #{gid} подтверждено. Поздравляем!")
     await cb.answer("Подтверждено!")
+    await complete_claim_flow(bot, gid)
 
 
 async def expire_winner_claims(bot: Bot):
-    expired = db.execute("SELECT giveaway_id,user_id FROM winner_claims WHERE status='pending' AND due_at<=? ORDER BY due_at LIMIT 50", (now_ts(),)).fetchall()
+    expired = db.execute(
+        "SELECT giveaway_id,user_id FROM winner_claims WHERE status='pending' AND due_at<=? ORDER BY due_at LIMIT 50",
+        (now_ts(),)
+    ).fetchall()
+    touched_giveaways = set()
     for claim in expired:
         gid, old_uid = claim["giveaway_id"], claim["user_id"]
+        touched_giveaways.add(gid)
         db.execute("BEGIN IMMEDIATE")
         try:
-            current = db.execute("SELECT status FROM winner_claims WHERE giveaway_id=? AND user_id=?", (gid, old_uid)).fetchone()
+            current = db.execute(
+                "SELECT status FROM winner_claims WHERE giveaway_id=? AND user_id=?",
+                (gid, old_uid)
+            ).fetchone()
             if not current or current["status"] != "pending":
                 db.rollback()
                 continue
-            current_winners = db.execute("SELECT user_id FROM participants WHERE giveaway_id=? AND is_winner=1", (gid,)).fetchall()
-            db.executemany("INSERT OR IGNORE INTO reroll_exclusions(giveaway_id,user_id) VALUES(?,?)",
-                           [(gid, row["user_id"]) for row in current_winners])
-            db.execute("UPDATE winner_claims SET status='expired' WHERE giveaway_id=? AND user_id=?", (gid, old_uid))
-            db.execute("UPDATE participants SET is_winner=0 WHERE giveaway_id=? AND user_id=?", (gid, old_uid))
-            candidate = db.execute("SELECT user_id FROM participants WHERE giveaway_id=? AND user_id NOT IN (SELECT user_id FROM reroll_exclusions WHERE giveaway_id=?) ORDER BY RANDOM() LIMIT 1", (gid, gid)).fetchone()
+            current_winners = db.execute(
+                "SELECT user_id FROM participants WHERE giveaway_id=? AND is_winner=1",
+                (gid,)
+            ).fetchall()
+            db.executemany(
+                "INSERT OR IGNORE INTO reroll_exclusions(giveaway_id,user_id) VALUES(?,?)",
+                [(gid, row["user_id"]) for row in current_winners]
+            )
+            db.execute(
+                "UPDATE winner_claims SET status='expired' WHERE giveaway_id=? AND user_id=?",
+                (gid, old_uid)
+            )
+            db.execute(
+                "UPDATE participants SET is_winner=0 WHERE giveaway_id=? AND user_id=?",
+                (gid, old_uid)
+            )
+            candidate = db.execute(
+                """SELECT user_id FROM participants WHERE giveaway_id=?
+                   AND user_id NOT IN (SELECT user_id FROM reroll_exclusions WHERE giveaway_id=?)
+                   ORDER BY RANDOM() LIMIT 1""",
+                (gid, gid)
+            ).fetchone()
             if candidate:
                 new_uid = candidate["user_id"]
-                db.execute("UPDATE participants SET is_winner=1 WHERE giveaway_id=? AND user_id=?", (gid, new_uid))
-                db.execute("INSERT OR IGNORE INTO reroll_exclusions(giveaway_id,user_id) VALUES(?,?)", (gid, new_uid))
+                db.execute(
+                    "UPDATE participants SET is_winner=1 WHERE giveaway_id=? AND user_id=?",
+                    (gid, new_uid)
+                )
+                db.execute(
+                    "INSERT OR IGNORE INTO reroll_exclusions(giveaway_id,user_id) VALUES(?,?)",
+                    (gid, new_uid)
+                )
                 ga = get_ga(gid)
                 minutes = max(1, int((ga or {}).get("claim_minutes") or 1))
-                db.execute("INSERT OR REPLACE INTO winner_claims(giveaway_id,user_id,due_at,status,created_at) VALUES(?,?,?,'pending',?)", (gid, new_uid, now_ts()+minutes*60, now_ts()))
+                db.execute(
+                    "INSERT OR REPLACE INTO winner_claims(giveaway_id,user_id,due_at,status,created_at) VALUES(?,?,?,'pending',?)",
+                    (gid, new_uid, now_ts() + minutes * 60, now_ts())
+                )
             db.commit()
         except Exception:
             db.rollback()
             log.exception("Не удалось заменить неподтвердившего победителя в конкурсе #%s", gid)
             continue
+
         replacement = candidate["user_id"] if candidate else "none"
         log_giveaway_event(gid, "winner_claim_expired", f"user_id={old_uid}; replacement={replacement}")
         try:
-            await bot.send_message(old_uid, f"⌛ Срок подтверждения приза по конкурсу #{gid} истёк. Выбрали следующего участника.")
+            await bot.send_message(
+                old_uid,
+                f"⌛ Срок подтверждения приза по конкурсу #{gid} истёк. Выбрали следующего участника."
+            )
         except Exception:
             pass
         if candidate:
             try:
-                kb_claim = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🎁 Подтвердить получение приза", callback_data=f"claim:{gid}:yes")]])
-                await bot.send_message(candidate["user_id"], f"🎉 Вас выбрали новым победителем конкурса #{gid}! Подтвердите получение приза в течение {minutes} мин.", reply_markup=kb_claim)
+                kb_claim = InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(text="🎁 Подтвердить получение приза", callback_data=f"claim:{gid}:yes")
+                ]])
+                await bot.send_message(
+                    candidate["user_id"],
+                    f"🎉 Вас выбрали новым победителем конкурса #{gid}! "
+                    f"Подтвердите получение приза в течение {minutes} мин.",
+                    reply_markup=kb_claim
+                )
             except Exception:
                 log.exception("Не удалось отправить запрос подтверждения новому победителю #%s", gid)
+
+    for gid in touched_giveaways:
+        await complete_claim_flow(bot, gid)
 
 
 quick_lock = asyncio.Lock()
