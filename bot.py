@@ -346,6 +346,83 @@ async def web_owned_giveaway(request, gid):
         raise web.HTTPForbidden(text="Нет доступа к этому конкурсу")
     return ga
 
+async def web_edit_giveaway(request):
+    gid = int(request.match_info["gid"])
+    ga = await web_owned_giveaway(request, gid)
+    if ga["status"] not in ("scheduled", "active"):
+        raise web.HTTPConflict(text="Редактировать можно только запланированный или активный конкурс")
+    data = await request.json()
+    body = str(data.get("text") or "").strip()
+    button = str(data.get("button") or "").strip()[:40]
+    try:
+        winners = max(1, min(100, int(data.get("winners_cnt", ga["winners_cnt"]))))
+        max_participants = int(data.get("max_participants") or 0) or None
+        end_at = int(data.get("end_at") or 0) or None
+    except (TypeError, ValueError):
+        raise web.HTTPBadRequest(text="Проверьте количество победителей, лимит и дату итогов")
+    if not body or not button:
+        raise web.HTTPBadRequest(text="Текст конкурса и название кнопки обязательны")
+    current_count = count_participants(gid)
+    if max_participants is not None and max_participants < current_count:
+        raise web.HTTPBadRequest(text="Нельзя установить лимит меньше текущего числа участников")
+    if ga["kind"] == "normal" and (not end_at or end_at <= now_ts()):
+        raise web.HTTPBadRequest(text="Дата итогов должна быть в будущем")
+    db.execute(
+        "UPDATE giveaways SET text=?,button=?,winners_cnt=?,max_participants=?,end_at=? WHERE id=?",
+        (body, button, winners, max_participants, end_at, gid)
+    )
+    db.commit()
+    updated = get_ga(gid)
+    if ga["status"] == "active":
+        bot = request.app["bot"]
+        message_map = {}
+        try:
+            message_map = json.loads(ga.get("post_messages") or "{}")
+        except Exception:
+            message_map = {}
+        if not message_map and ga.get("message_id"):
+            message_map[str(ga["channel_id"])] = ga["message_id"]
+        errors = []
+        for channel, message_id in message_map.items():
+            try:
+                if ga.get("photo"):
+                    await bot.edit_message_caption(
+                        chat_id=channel, message_id=message_id,
+                        caption=post_caption(updated), reply_markup=post_keyboard(updated)
+                    )
+                else:
+                    await bot.edit_message_text(
+                        chat_id=channel, message_id=message_id,
+                        text=post_caption(updated), reply_markup=post_keyboard(updated)
+                    )
+            except Exception as exc:
+                errors.append(str(exc)[:160])
+        if errors:
+            log.warning("Не все сообщения конкурса #%s удалось обновить: %s", gid, errors)
+            log_giveaway_event(gid, "edited", "database saved; Telegram update warning: " + "; ".join(errors))
+            return web.json_response({"ok": True, "message": "Настройки сохранены, но не все публикации удалось обновить. Проверьте права бота.", "warning": True})
+    log_giveaway_event(gid, "edited", "updated from Mini App")
+    return web.json_response({"ok": True, "message": "Изменения сохранены"})
+
+
+async def web_preview_draft(request):
+    data = await request.json()
+    kind = str(data.get("kind") or "normal")
+    if kind not in ("normal", "quick"):
+        raise web.HTTPBadRequest(text="Некорректный тип конкурса")
+    try:
+        winners = max(1, min(100, int(data.get("winners_cnt") or 1)))
+        limit = int(data.get("max_participants") or 0) or None
+    except (TypeError, ValueError):
+        raise web.HTTPBadRequest(text="Проверьте число победителей и лимит")
+    draft = {"id": 0, "kind": kind, "text": str(data.get("text") or "").strip(),
+             "winners_cnt": winners, "max_participants": limit, "button": str(data.get("button") or "Участвовать"),
+             "sub_targets_json": ""}
+    if not draft["text"]:
+        raise web.HTTPBadRequest(text="Введите текст конкурса для предпросмотра")
+    return web.json_response({"ok": True, "caption": post_caption(draft), "button": draft["button"], "photo": bool(data.get("photo"))})
+
+
 async def web_preview(request):
     gid = int(request.match_info["gid"])
     ga = await web_owned_giveaway(request, gid)
@@ -581,6 +658,8 @@ async def start_webapp(bot):
     app.router.add_post("/api/giveaways/{gid}/claims/{user_id}/issue", web_claim_issue)
     app.router.add_post("/api/upload-photo", web_upload_photo)
     app.router.add_get("/api/giveaways/{gid}/preview", web_preview)
+    app.router.add_put("/api/giveaways/{gid}", web_edit_giveaway)
+    app.router.add_post("/api/preview-draft", web_preview_draft)
     app.router.add_get("/api/giveaways/{gid}/export", web_export)
     app.router.add_get("/api/giveaways/{gid}/events", web_events)
     app.router.add_post("/api/giveaways/{gid}/{action}", web_action)
