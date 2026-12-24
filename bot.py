@@ -79,6 +79,9 @@ from pathlib import Path
 import urllib.parse
 
 WEBAPP_URL = os.getenv("WEBAPP_URL", "").strip()
+# BotHost может передать домен без схемы — Telegram требует полный HTTPS URL.
+if WEBAPP_URL and "://" not in WEBAPP_URL:
+    WEBAPP_URL = "https://" + WEBAPP_URL
 WEBAPP_HOST = os.getenv("WEBAPP_HOST", "0.0.0.0").strip()
 WEBAPP_PORT = int(os.getenv("PORT", os.getenv("WEBAPP_PORT", "10000")))
 
@@ -2236,37 +2239,50 @@ async def confirm_ok(cb: CallbackQuery, state: FSMContext, bot: Bot):
 async def main():
     global BOT_USERNAME
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-    me = await bot.get_me()
-    BOT_USERNAME = me.username or ""
-    # Открываем Mini App из меню Telegram, если WEBAPP_URL задан.
-    if WEBAPP_URL:
-        from aiogram.types import MenuButtonWebApp, WebAppInfo
-        await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(text="Кабинет", web_app=WebAppInfo(url=WEBAPP_URL)))
-    else:
-        await bot.set_chat_menu_button(menu_button=MenuButtonDefault())
-    await bot.set_my_commands([
-        BotCommand(command="pomosh", description="Показать справку"),
-        BotCommand(command="sozdat", description="Создать розыгрыш"),
-        BotCommand(command="spisok", description="Мои активные розыгрыши"),
-        BotCommand(command="itogi", description="Досрочно подвести итоги"),
-        BotCommand(command="povtor", description="Повторно выбрать победителей"),
-        BotCommand(command="otmena", description="Отменить розыгрыш"),
-        BotCommand(command="stop", description="Остановить создание розыгрыша"),
-    ])
-    dp = Dispatcher()
-    dp.include_router(router)
-    scheduler_task = asyncio.create_task(scheduler(bot))
-    web_runner = await start_webapp(bot)
+    scheduler_task = None
+    web_runner = None
     try:
+        me = await bot.get_me()
+        BOT_USERNAME = me.username or ""
+        # Открываем Mini App из меню Telegram, если WEBAPP_URL задан.
+        if WEBAPP_URL:
+            from aiogram.types import MenuButtonWebApp, WebAppInfo
+            await bot.set_chat_menu_button(
+                menu_button=MenuButtonWebApp(
+                    text="Кабинет",
+                    web_app=WebAppInfo(url=WEBAPP_URL)
+                )
+            )
+            log.info("Mini App URL установлен: %s", WEBAPP_URL)
+        else:
+            await bot.set_chat_menu_button(menu_button=MenuButtonDefault())
+            log.warning("WEBAPP_URL не задан — кнопка Mini App отключена.")
+
+        await bot.set_my_commands([
+            BotCommand(command="pomosh", description="Показать справку"),
+            BotCommand(command="sozdat", description="Создать розыгрыш"),
+            BotCommand(command="spisok", description="Мои активные розыгрыши"),
+            BotCommand(command="itogi", description="Досрочно подвести итоги"),
+            BotCommand(command="povtor", description="Повторно выбрать победителей"),
+            BotCommand(command="otmena", description="Отменить розыгрыш"),
+            BotCommand(command="stop", description="Остановить создание розыгрыша"),
+        ])
+        dp = Dispatcher()
+        dp.include_router(router)
+        scheduler_task = asyncio.create_task(scheduler(bot))
+        web_runner = await start_webapp(bot)
         await dp.start_polling(bot)
     finally:
-        await web_runner.cleanup()
-        scheduler_task.cancel()
-        try:
-            await scheduler_task
-        except asyncio.CancelledError:
-            pass
+        if web_runner is not None:
+            await web_runner.cleanup()
+        if scheduler_task is not None:
+            scheduler_task.cancel()
+            try:
+                await scheduler_task
+            except asyncio.CancelledError:
+                pass
         await bot.session.close()
+
 
 if __name__ == "__main__":
     asyncio.run(main())
