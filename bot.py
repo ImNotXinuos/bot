@@ -427,6 +427,8 @@ async def web_edit_giveaway(request):
     if not body or not button:
         raise web.HTTPBadRequest(text="Текст конкурса и название кнопки обязательны")
     current_count = count_participants(gid)
+    if max_participants is not None and max_participants < winners:
+        raise web.HTTPBadRequest(text="Лимит участников не может быть меньше числа победителей")
     if max_participants is not None and max_participants < current_count:
         raise web.HTTPBadRequest(text="Нельзя установить лимит меньше текущего числа участников")
     if ga["kind"] == "normal" and end_at and end_at <= now_ts():
