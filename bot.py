@@ -368,9 +368,13 @@ async def web_edit_giveaway(request):
             upload_id = int(photo.split(":", 1)[1])
         except ValueError:
             raise web.HTTPBadRequest(text="Некорректное изображение")
-        upload = db.execute("SELECT id FROM giveaway_uploads WHERE id=? AND owner_id=?", (upload_id, int(ga.get("created_by") or 0))).fetchone()
-        if not upload:
+        upload = db.execute("SELECT id,owner_id FROM giveaway_uploads WHERE id=?", (upload_id,)).fetchone()
+        if not upload or (int(upload["owner_id"]) != int(request["tg_user"]["id"]) and int(request["tg_user"]["id"]) != OWNER_ID):
             raise web.HTTPForbidden(text="Это изображение загружено другим пользователем")
+        # Храним фото под владельцем конкурса: так его сможет прочитать publish()/редактор.
+        if int(upload["owner_id"]) != int(ga.get("created_by") or 0):
+            db.execute("UPDATE giveaway_uploads SET owner_id=? WHERE id=?", (int(ga.get("created_by") or 0), upload_id))
+            db.commit()
     elif photo and photo != ga.get("photo"):
         raise web.HTTPBadRequest(text="Для нового изображения загрузите файл через редактор")
     if ga["status"] == "active" and ga.get("photo") and not photo:
