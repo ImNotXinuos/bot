@@ -1460,7 +1460,7 @@ async def scheduler(bot: Bot):
                 log.exception("Не удалось опубликовать розыгрыш #%s", ga["id"])
 
         for ga in db.execute(
-            "SELECT id FROM giveaways WHERE status='active' AND kind != 'quick' AND end_at<=? AND (sub_targets_json IS NULL OR sub_targets_json='')", (t,)
+            "SELECT id FROM giveaways WHERE status='active' AND kind != 'quick' AND end_at IS NOT NULL AND end_at<=?", (t,)
         ).fetchall():
             try:
                 await finish_timed(bot, ga["id"])
@@ -2007,10 +2007,6 @@ async def finish_cmd(m: Message, bot: Bot, state: FSMContext):
         return await m.answer("Вы не являетесь создателем этого розыгрыша.")
     if ga["status"] == "finished":
         return await m.answer(f"Розыгрыш #{gid} уже завершён.")
-    if ga.get("sub_targets_json"):
-        return await m.answer(
-            "Этот розыгрыш завершается только после достижения заданного количества подписчиков во всех указанных каналах."
-        )
     if ga["status"] != "active":
         return await m.answer(f"Розыгрыш #{gid} не активен (статус: {ga['status']}).")
     await finish_timed(bot, gid)
@@ -2284,11 +2280,8 @@ async def ask_sub_target_step(m: Message, state: FSMContext):
     
     if idx >= len(chs):
         d = await state.get_data()
-        if d.get("sub_targets_map"):
-            # Если задан хотя бы один порог подписчиков, это единственное
-            # условие завершения: без лимита участников и без таймера.
-            await state.update_data(max_participants=None, end_at=None)
-            return await ask_post_at(m, state)
+        # Порог подписчиков, лимит участников и время — независимые условия.
+        # Конкурс завершится при первом выполненном условии.
         return await ask_max_participants(m, state)
         
     current_ch = chs[idx]
@@ -2319,9 +2312,8 @@ async def sub_target_skip(cb: CallbackQuery, state: FSMContext):
 async def sub_target_skip_all(cb: CallbackQuery, state: FSMContext):
     await cb.answer()
     d = await state.get_data()
-    if d.get("sub_targets_map"):
-        await state.update_data(max_participants=None, end_at=None)
-        return await ask_post_at(cb.message, state)
+    # Даже при заданных порогах подписчиков можно дополнительно задать
+    # лимит участников и крайнее время завершения.
     await ask_max_participants(cb.message, state)
 
 
