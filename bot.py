@@ -168,7 +168,7 @@ async def web_withdraw_participation(request):
 async def web_giveaways(request):
     uid = int(request["tg_user"]["id"])
     rows = db.execute(
-        "SELECT g.id,g.channel_id,g.kind,g.text,g.photo,g.button,g.winners_cnt,g.max_participants,g.end_at,g.status,g.created_by,g.claim_minutes,g.extra_channels,"
+        "SELECT g.id,g.channel_id,g.kind,g.text,g.photo,g.button,g.winners_cnt,g.max_participants,g.end_at,g.status,g.created_by,g.claim_minutes,g.extra_channels,g.sub_targets_json,g.post_at,"
         "(SELECT COUNT(*) FROM participants p WHERE p.giveaway_id=g.id) AS participants_count,"
         "(SELECT COUNT(*) FROM winner_claims wc WHERE wc.giveaway_id=g.id) AS claims_count "
         "FROM giveaways g WHERE g.created_by=? ORDER BY g.id DESC LIMIT 100", (uid,)
@@ -561,17 +561,26 @@ async def web_create_giveaway(request):
             raise ValueError()
     except (TypeError, ValueError):
         raise web.HTTPBadRequest(text="Проверьте количество победителей и лимит")
-    try:
-        member = await request.app["bot"].get_chat_member(channel, uid)
-        if member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
-            raise web.HTTPForbidden(text="Вы должны быть администратором указанного канала")
-        bot_member = await request.app["bot"].get_chat_member(channel, (await request.app["bot"].get_me()).id)
-        if bot_member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR) or not getattr(bot_member, "can_post_messages", False):
-            raise web.HTTPBadRequest(text="Добавьте бота администратором канала с правом публикации")
-    except web.HTTPException:
-        raise
-    except Exception:
-        raise web.HTTPBadRequest(text="Не удалось проверить канал. Укажите @username публичного канала и проверьте права бота")
+    bot = request.app["bot"]
+    # Проверяем основной и все дополнительные каналы до записи конкурса.
+    extra_channels = []
+    for item in re.split(r"[,\\s]+", str(data.get("extra_channels") or "").strip()):
+        item = item.strip()
+        if item and item != channel and item not in extra_channels:
+            extra_channels.append(item)
+    for target_channel in [channel] + extra_channels:
+        try:
+            member = await bot.get_chat_member(target_channel, uid)
+            if member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
+                raise web.HTTPForbidden(text=f"Вы должны быть администратором канала {target_channel}")
+            bot_member = await bot.get_chat_member(target_channel, (await bot.get_me()).id)
+            if bot_member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR) or not getattr(bot_member, "can_post_messages", False):
+                raise web.HTTPBadRequest(text=f"Добавьте бота администратором канала {target_channel} с правом публикации")
+        except web.HTTPException:
+            raise
+        except Exception:
+            raise web.HTTPBadRequest(text=f"Не удалось проверить канал {target_channel}. Проверьте username и права бота")
+
     end_at = None
     if kind == "normal":
         raw_end = str(data.get("end_at") or "").strip()
@@ -585,22 +594,67 @@ async def web_create_giveaway(request):
                 raise web.HTTPBadRequest(text="Некорректная дата завершения")
         if not end_at or end_at <= now_ts():
             raise web.HTTPBadRequest(text="Укажите дату итогов в будущем")
+
+    raw_post = str(data.get("post_at") or "").strip()
+    if raw_post:
+        try:
+            post_dt = datetime.fromisoformat(raw_post)
+            if post_dt.tzinfo is None:
+                post_dt = post_dt.replace(tzinfo=TZ)
+            post_at = int(post_dt.timestamp())
+        except ValueError:
+            raise web.HTTPBadRequest(text="Некорректная дата публикации")
+    else:
+        post_at = now_ts()
+    if post_at <= now_ts() - 5:
+        raise web.HTTPBadRequest(text="Дата публикации уже прошла")
+    if end_at and end_at <= post_at:
+        raise web.HTTPBadRequest(text="Итоги должны быть позже публикации конкурса")
+
+    # Формат порогов: @channel=1000, @sponsor=500. Указываются абсолютные значения.
+    targets = {}
+    raw_targets = str(data.get("sub_targets") or "").strip()
+    if raw_targets:
+        for entry in re.split(r"[,;\\n]+", raw_targets):
+            entry = entry.strip()
+            if not entry:
+                continue
+            match = re.fullmatch(r"([^=\\s]+)\\s*=\\s*(\\d+)", entry)
+            if not match or int(match.group(2)) < 1:
+                raise web.HTTPBadRequest(text="Пороги укажите в формате @channel=1000, @sponsor=500")
+            target_channel, target_count = match.group(1), int(match.group(2))
+            if target_channel not in [channel] + extra_channels:
+                raise web.HTTPBadRequest(text=f"Канал {target_channel} должен быть основным или дополнительным")
+            try:
+                chat = await bot.get_chat(target_channel)
+            except Exception:
+                raise web.HTTPBadRequest(text=f"Не удалось получить канал порога {target_channel}")
+            targets[str(chat.id)] = {"target_count": target_count, "reached": False,
+                                     "display": ("@" + chat.username) if chat.username else (chat.title or target_channel)}
+    if kind == "quick" and (end_at or targets):
+        raise web.HTTPBadRequest(text="Быстрый конкурс не поддерживает таймер и пороги подписчиков")
+
     cur = db.execute(
-        "INSERT INTO giveaways(channel_id,kind,text,photo,button,winners_cnt,max_participants,post_at,end_at,status,created_by,claim_minutes) VALUES(?,?,?,?,?,?,?,?,?,'scheduled',?,?)",
+        "INSERT INTO giveaways(channel_id,kind,text,photo,button,winners_cnt,max_participants,post_at,end_at,status,created_by,claim_minutes,extra_channels,sub_targets_json) VALUES(?,?,?,?,?,?,?,?,?,'scheduled',?,0,?,?)",
         (channel, kind, body, str(data.get("photo") or "").strip() or None, button, winners,
-         max_participants, now_ts(), end_at, uid, max(0, min(10080, int(data.get("claim_minutes") or 0))))
+         max_participants, post_at, end_at, uid, " ".join(extra_channels),
+         json.dumps(targets, ensure_ascii=False) if targets else "")
     )
     db.commit()
     gid = cur.lastrowid
-    try:
-        await publish(request.app["bot"], gid)
-    except Exception as exc:
-        log.exception("Mini App publication failed for giveaway #%s", gid)
-        db.execute("UPDATE giveaways SET status='cancelled' WHERE id=? AND status='publishing'", (gid,))
-        db.commit()
-        raise web.HTTPBadRequest(text="Не удалось опубликовать конкурс: " + str(exc)[:300])
-    log_giveaway_event(gid, "published", "created from Mini App")
-    return web.json_response({"ok": True, "id": gid, "message": "Конкурс опубликован"})
+    if post_at <= now_ts() + 5:
+        try:
+            await publish(bot, gid)
+        except Exception as exc:
+            log.exception("Mini App publication failed for giveaway #%s", gid)
+            db.execute("UPDATE giveaways SET status='cancelled' WHERE id=? AND status='publishing'", (gid,))
+            db.commit()
+            raise web.HTTPBadRequest(text="Не удалось опубликовать конкурс: " + str(exc)[:300])
+        message = "Конкурс опубликован"
+    else:
+        message = "Конкурс запланирован на " + fmt_ts(post_at)
+    log_giveaway_event(gid, "created_from_miniapp", message)
+    return web.json_response({"ok": True, "id": gid, "message": message})
 
 
 async def web_export(request):
