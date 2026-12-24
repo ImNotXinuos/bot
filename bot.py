@@ -38,6 +38,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     BufferedInputFile,
+    InputMediaPhoto,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -354,12 +355,45 @@ async def web_edit_giveaway(request):
     data = await request.json()
     body = str(data.get("text") or "").strip()
     button = str(data.get("button") or "").strip()[:40]
+    photo = str(data.get("photo") or "").strip() or None
+    extra_channels = str(data.get("extra_channels") or "").strip()
     try:
         winners = max(1, min(100, int(data.get("winners_cnt", ga["winners_cnt"]))))
         max_participants = int(data.get("max_participants") or 0) or None
         end_at = int(data.get("end_at") or 0) or None
     except (TypeError, ValueError):
         raise web.HTTPBadRequest(text="Проверьте количество победителей, лимит и дату итогов")
+    if photo and photo.startswith("upload:"):
+        try:
+            upload_id = int(photo.split(":", 1)[1])
+        except ValueError:
+            raise web.HTTPBadRequest(text="Некорректное изображение")
+        upload = db.execute("SELECT id FROM giveaway_uploads WHERE id=? AND owner_id=?", (upload_id, int(ga.get("created_by") or 0))).fetchone()
+        if not upload:
+            raise web.HTTPForbidden(text="Это изображение загружено другим пользователем")
+    elif photo and photo != ga.get("photo"):
+        raise web.HTTPBadRequest(text="Для нового изображения загрузите файл через редактор")
+    if ga["status"] == "active" and ga.get("photo") and not photo:
+        raise web.HTTPBadRequest(text="У активного конкурса нельзя убрать изображение. Можно заменить его другим файлом.")
+    # Проверяем дополнительные каналы до изменения базы.
+    new_channels = []
+    for channel in re.split(r"[,\\s]+", extra_channels):
+        channel = channel.strip()
+        if channel and channel != str(ga["channel_id"]) and channel not in new_channels:
+            new_channels.append(channel)
+    bot = request.app["bot"]
+    for channel in new_channels:
+        try:
+            owner_member = await bot.get_chat_member(channel, int(request["tg_user"]["id"]))
+            bot_member = await bot.get_chat_member(channel, (await bot.get_me()).id)
+            if owner_member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
+                raise web.HTTPForbidden(text=f"Вы не администратор канала {channel}")
+            if bot_member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR) or not getattr(bot_member, "can_post_messages", False):
+                raise web.HTTPBadRequest(text=f"У бота нет прав публикации в канале {channel}")
+        except web.HTTPException:
+            raise
+        except Exception:
+            raise web.HTTPBadRequest(text=f"Не удалось проверить канал {channel}. Проверьте username и права бота")
     if not body or not button:
         raise web.HTTPBadRequest(text="Текст конкурса и название кнопки обязательны")
     current_count = count_participants(gid)
@@ -367,14 +401,14 @@ async def web_edit_giveaway(request):
         raise web.HTTPBadRequest(text="Нельзя установить лимит меньше текущего числа участников")
     if ga["kind"] == "normal" and (not end_at or end_at <= now_ts()):
         raise web.HTTPBadRequest(text="Дата итогов должна быть в будущем")
+    # Основной канал остаётся неизменным; редактируются только дополнительные площадки.
     db.execute(
-        "UPDATE giveaways SET text=?,button=?,winners_cnt=?,max_participants=?,end_at=? WHERE id=?",
-        (body, button, winners, max_participants, end_at, gid)
+        "UPDATE giveaways SET text=?,button=?,winners_cnt=?,max_participants=?,end_at=?,photo=?,extra_channels=? WHERE id=?",
+        (body, button, winners, max_participants, end_at, photo, " ".join(new_channels), gid)
     )
     db.commit()
     updated = get_ga(gid)
     if ga["status"] == "active":
-        bot = request.app["bot"]
         message_map = {}
         try:
             message_map = json.loads(ga.get("post_messages") or "{}")
@@ -382,25 +416,54 @@ async def web_edit_giveaway(request):
             message_map = {}
         if not message_map and ga.get("message_id"):
             message_map[str(ga["channel_id"])] = ga["message_id"]
+        desired = [str(ga["channel_id"])] + new_channels
         errors = []
-        for channel, message_id in message_map.items():
+        old_channels = set(message_map)
+        new_set = set(desired)
+        # Удаляем публикации с дополнительных каналов, которые убрали из списка.
+        for channel in old_channels - new_set:
             try:
-                if ga.get("photo"):
-                    await bot.edit_message_caption(
-                        chat_id=channel, message_id=message_id,
-                        caption=post_caption(updated), reply_markup=post_keyboard(updated)
-                    )
-                else:
-                    await bot.edit_message_text(
-                        chat_id=channel, message_id=message_id,
-                        text=post_caption(updated), reply_markup=post_keyboard(updated)
-                    )
+                await bot.delete_message(channel, message_map[channel])
+                message_map.pop(channel, None)
             except Exception as exc:
-                errors.append(str(exc)[:160])
+                errors.append(f"{channel}: {str(exc)[:120]}")
+        # Обновляем существующие посты; при замене фото используем editMessageMedia.
+        photo_source = get_giveaway_photo_input(updated)
+        for channel in desired:
+            message_id = message_map.get(channel)
+            try:
+                if message_id:
+                    if photo_source:
+                        media = photo_source
+                        if isinstance(photo_source, tuple):
+                            media = BufferedInputFile(photo_source[0], filename=photo_source[1])
+                        await bot.edit_message_media(
+                            chat_id=channel, message_id=message_id,
+                            media=InputMediaPhoto(media=media, caption=post_caption(updated), parse_mode=ParseMode.HTML),
+                            reply_markup=post_keyboard(updated)
+                        )
+                    else:
+                        await bot.edit_message_text(
+                            chat_id=channel, message_id=message_id,
+                            text=post_caption(updated), reply_markup=post_keyboard(updated)
+                        )
+                else:
+                    # Новый дополнительный канал получает отдельный пост.
+                    if photo_source:
+                        media = BufferedInputFile(photo_source[0], filename=photo_source[1]) if isinstance(photo_source, tuple) else photo_source
+                        message = await bot.send_photo(channel, media, caption=post_caption(updated), reply_markup=post_keyboard(updated))
+                    else:
+                        message = await bot.send_message(channel, post_caption(updated), reply_markup=post_keyboard(updated))
+                    message_map[channel] = message.message_id
+            except Exception as exc:
+                errors.append(f"{channel}: {str(exc)[:120]}")
+        db.execute("UPDATE giveaways SET post_messages=?,message_id=? WHERE id=?",
+                   (json.dumps(message_map), message_map.get(str(ga["channel_id"]), ga.get("message_id")), gid))
+        db.commit()
         if errors:
-            log.warning("Не все сообщения конкурса #%s удалось обновить: %s", gid, errors)
-            log_giveaway_event(gid, "edited", "database saved; Telegram update warning: " + "; ".join(errors))
-            return web.json_response({"ok": True, "message": "Настройки сохранены, но не все публикации удалось обновить. Проверьте права бота.", "warning": True})
+            log.warning("Не все публикации конкурса #%s обновлены: %s", gid, errors)
+            log_giveaway_event(gid, "edited", "publication update warning: " + "; ".join(errors))
+            return web.json_response({"ok": True, "message": "Настройки сохранены, но не все публикации обновились: " + "; ".join(errors), "warning": True})
     log_giveaway_event(gid, "edited", "updated from Mini App")
     return web.json_response({"ok": True, "message": "Изменения сохранены"})
 
