@@ -137,7 +137,7 @@ async def web_profile(request):
     ).fetchone()
     recent = db.execute(
         """SELECT p.giveaway_id, p.is_winner, p.joined_at,
-                  g.text, g.status
+                  g.text, g.status, g.created_by
            FROM participants p
            LEFT JOIN giveaways g ON g.id=p.giveaway_id
            WHERE p.user_id=?
@@ -152,6 +152,30 @@ async def web_profile(request):
         },
         "recent": recent
     })
+
+
+async def web_withdraw_participation(request):
+    gid = int(request.match_info["gid"])
+    user_id = int(request["tg_user"]["id"])
+    ga = get_ga(gid)
+    if not ga or ga.get("status") != "active":
+        raise web.HTTPConflict(text="Отменить участие уже нельзя: конкурс завершён или закрыт")
+    row = db.execute(
+        "SELECT device_id,ip_address,is_winner FROM participants WHERE giveaway_id=? AND user_id=?",
+        (gid, user_id)
+    ).fetchone()
+    if not row:
+        raise web.HTTPNotFound(text="Вы уже не участвуете в этом конкурсе")
+    if row.get("is_winner"):
+        raise web.HTTPConflict(text="Победитель не может отменить участие после выбора")
+    db.execute(
+        "INSERT OR REPLACE INTO participant_withdrawals(giveaway_id,user_id,device_id,ip_address,withdrawn_at) VALUES(?,?,?,?,?)",
+        (gid, user_id, row.get("device_id") or "", row.get("ip_address") or "", now_ts())
+    )
+    db.execute("DELETE FROM participants WHERE giveaway_id=? AND user_id=?", (gid, user_id))
+    db.commit()
+    log_giveaway_event(gid, "participant_withdrew", "user_id=" + str(user_id) + " via Mini App")
+    return web.json_response({"ok": True, "message": "Вы вышли из конкурса"})
 
 
 async def web_giveaways(request):
@@ -452,12 +476,13 @@ async def web_dashboard(request):
     return web.FileResponse(Path(__file__).parent / "web" / "index.html")
 
 async def start_webapp(bot):
-    app = web.Application(client_max_size=8 * 1024 * 1024, middlewares=[miniapp_auth])
+    app = web.Application(client_max_size=9 * 1024 * 1024, middlewares=[miniapp_auth])
     app['bot'] = bot
     app.router.add_get("/", web_dashboard)
     app.router.add_get("/health", web_health)
     app.router.add_get("/api/me", web_me)
     app.router.add_get("/api/profile", web_profile)
+    app.router.add_post("/api/participation/{gid}/withdraw", web_withdraw_participation)
     app.router.add_get("/api/giveaways", web_giveaways)
     app.router.add_get("/api/giveaways/{gid}/claims", web_giveaway_claims)
     app.router.add_post("/api/giveaways/{gid}/claims/{user_id}/issue", web_claim_issue)
