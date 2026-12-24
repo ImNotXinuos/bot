@@ -255,21 +255,13 @@ async def web_upload_photo(request):
     data = await field.read(decode=False)
     if not data or len(data) > 8 * 1024 * 1024:
         raise web.HTTPBadRequest(text="Изображение пустое или превышает 8 МБ")
-    bot = request.app["bot"]
-    try:
-        uploaded = await bot.send_photo(
-            uid,
-            BufferedInputFile(data, filename=field.filename or "contest-image.jpg")
-        )
-        file_id = uploaded.photo[-1].file_id
-        try:
-            await bot.delete_message(uid, uploaded.message_id)
-        except Exception:
-            log.warning("Не удалось удалить временное сообщение с загруженной картинкой для %s", uid)
-        return web.json_response({"ok": True, "file_id": file_id})
-    except Exception as exc:
-        log.exception("Mini App photo upload failed for user %s", uid)
-        raise web.HTTPBadRequest(text="Не удалось загрузить изображение через Telegram: " + str(exc)[:180])
+    ext = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}[content_type]
+    cur = db.execute(
+        "INSERT INTO giveaway_uploads(owner_id,image_data,filename,mime_type,created_at) VALUES(?,?,?,?,?)",
+        (uid, data, "contest-image." + ext, content_type, now_ts())
+    )
+    db.commit()
+    return web.json_response({"ok": True, "photo": "upload:" + str(cur.lastrowid)})
 
 
 async def web_owned_giveaway(request, gid):
@@ -607,6 +599,11 @@ CREATE TABLE IF NOT EXISTS giveaway_templates (
  id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL, name TEXT NOT NULL,
  settings_json TEXT NOT NULL, created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS giveaway_uploads (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL,
+ image_data BLOB NOT NULL, filename TEXT NOT NULL, mime_type TEXT NOT NULL,
+ created_at INTEGER NOT NULL
+);
 """)
 db.commit()
 
@@ -833,6 +830,25 @@ async def ensure_sub_target_displays(bot: Bot, gid: int) -> None:
         db.commit()
 
 
+def get_giveaway_photo_input(ga):
+    photo = ga.get("photo")
+    if not photo:
+        return None
+    if isinstance(photo, str) and photo.startswith("upload:"):
+        try:
+            upload_id = int(photo.split(":", 1)[1])
+        except (TypeError, ValueError):
+            raise RuntimeError("Некорректная ссылка на загруженное изображение")
+        row = db.execute(
+            "SELECT image_data,filename FROM giveaway_uploads WHERE id=? AND owner_id=?",
+            (upload_id, int(ga.get("created_by") or 0))
+        ).fetchone()
+        if not row:
+            raise RuntimeError("Загруженное изображение не найдено")
+        return (row["image_data"], row["filename"])
+    return photo
+
+
 async def publish(bot: Bot, gid: int):
     # Атомарный захват публикации, чтобы scheduler и мгновенная отправка не опубликовали дважды
     cur = db.execute("UPDATE giveaways SET status='publishing' WHERE id=? AND status='scheduled'", (gid,))
@@ -857,6 +873,7 @@ async def publish(bot: Bot, gid: int):
     ga = get_ga(gid) or ga
     preview = dict(ga)
     preview["status"] = "active"
+    photo_source = get_giveaway_photo_input(ga)
 
     # Порог подписчиков абсолютный: итоги публикуются, когда текущее
     # количество подписчиков в каждом указанном канале достигнет target_count.
@@ -868,9 +885,10 @@ async def publish(bot: Bot, gid: int):
     try:
         for ch in all_target_channels:
             try:
-                if ga["photo"]:
+                if photo_source:
+                    photo = BufferedInputFile(photo_source[0], filename=photo_source[1]) if isinstance(photo_source, tuple) else photo_source
                     m = await asyncio.wait_for(
-                        bot.send_photo(ch, ga["photo"], caption=post_caption(preview),
+                        bot.send_photo(ch, photo, caption=post_caption(preview),
                                        reply_markup=post_keyboard(ga)),
                         timeout=25)
                 else:
