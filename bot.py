@@ -700,7 +700,7 @@ def audited_draw(gid: int, pool: list[int], count: int, draw_type: str):
         "seed": seed,
         "winners": chosen
     }, ensure_ascii=False, separators=(",", ":"))
-    log_giveaway_event(gid, "fair_draw" if draw_type == "initial" else "fair_reroll", details)
+    db.execute("INSERT INTO giveaway_events(giveaway_id,event_type,details,created_at) VALUES(?,?,?,?)", (gid, "fair_draw" if draw_type == "initial" else "fair_reroll", details, now_ts()))
     return chosen
 
 
