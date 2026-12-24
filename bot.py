@@ -410,7 +410,7 @@ def ensure_column(table: str, column: str, definition: str) -> None:
     allowed = {
         "giveaways": {
             "max_participants", "channel_id", "extra_channels",
-            "sub_targets_json", "post_messages", "created_by",
+            "sub_targets_json", "post_messages", "created_by", "claim_minutes",
         },
         "participants": {"ip_address", "device_id"},
     }
@@ -433,6 +433,7 @@ ensure_column("giveaways", "created_by", "INTEGER")
 ensure_column("giveaways", "extra_channels", "TEXT DEFAULT ''")
 ensure_column("giveaways", "sub_targets_json", "TEXT DEFAULT ''")
 ensure_column("giveaways", "post_messages", "TEXT DEFAULT ''")
+ensure_column("giveaways", "claim_minutes", "INTEGER NOT NULL DEFAULT 0")
 ensure_column("participants", "ip_address", "TEXT")
 
 ensure_column("participants", "device_id", "TEXT")
@@ -445,6 +446,11 @@ CREATE TABLE IF NOT EXISTS blocked_participants (
 CREATE TABLE IF NOT EXISTS giveaway_events (
  id INTEGER PRIMARY KEY AUTOINCREMENT, giveaway_id INTEGER NOT NULL,
  event_type TEXT NOT NULL, details TEXT DEFAULT '', created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS winner_claims (
+ giveaway_id INTEGER NOT NULL, user_id INTEGER NOT NULL, due_at INTEGER NOT NULL,
+ status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL,
+ PRIMARY KEY(giveaway_id,user_id)
 );
 CREATE TABLE IF NOT EXISTS giveaway_templates (
  id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL, name TEXT NOT NULL,
