@@ -1101,7 +1101,7 @@ async def reroll_cmd(m: Message, bot: Bot, state: FSMContext):
     try:
         gid = int(m.text.split()[1])
     except (IndexError, ValueError):
-        return await m.answer("Пример: /reroll 3\\nКоманда выбирает новых победителей завершённого розыгрыша.")
+        return await m.answer("Пример: /reroll 3\nКоманда выбирает новых победителей завершённого розыгрыша.")
     ga = get_ga(gid)
     if not ga:
         return await m.answer("Розыгрыш с таким номером не найден.")
