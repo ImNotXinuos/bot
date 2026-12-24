@@ -26,6 +26,7 @@ import re
 import logging
 import os
 import random
+import secrets
 import sqlite3
 from zoneinfo import ZoneInfo
 
@@ -510,6 +511,11 @@ CREATE TABLE IF NOT EXISTS winner_claims (
  status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL,
  PRIMARY KEY(giveaway_id,user_id)
 );
+CREATE TABLE IF NOT EXISTS participant_withdrawals (
+ giveaway_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+ device_id TEXT DEFAULT '', ip_address TEXT DEFAULT '', withdrawn_at INTEGER NOT NULL,
+ PRIMARY KEY(giveaway_id,user_id)
+);
 CREATE TABLE IF NOT EXISTS giveaway_templates (
  id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL, name TEXT NOT NULL,
  settings_json TEXT NOT NULL, created_at INTEGER NOT NULL
@@ -662,6 +668,41 @@ def post_keyboard(ga) -> InlineKeyboardMarkup | None:
     else:
         btn = InlineKeyboardButton(text=label, callback_data=f"join:{ga['id']}")
     return InlineKeyboardMarkup(inline_keyboard=[[btn]])
+
+def participant_keyboard(ga):
+    rows = []
+    channel_link = get_channel_or_post_link(ga) if ga else None
+    if channel_link:
+        rows.append([InlineKeyboardButton(text="📢 Вернуться в канал", url=channel_link)])
+    rows.append([InlineKeyboardButton(text="🚪 Отменить участие", callback_data=f"leave:{ga['id']}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def winner_contact_keyboard(ga):
+    owner_id = int(ga.get("created_by") or 0) if ga else 0
+    if not owner_id:
+        return None
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="✉️ Связаться с организатором", url=f"tg://user?id={owner_id}")
+    ]])
+
+
+def audited_draw(gid: int, pool: list[int], count: int, draw_type: str):
+    """Воспроизводимый случайный отбор с контрольными данными в журнале."""
+    seed = secrets.token_hex(32)
+    ordered_pool = sorted(int(uid) for uid in pool)
+    pool_hash = hashlib.sha256(",".join(map(str, ordered_pool)).encode()).hexdigest()
+    chosen = random.Random(int(seed, 16)).sample(ordered_pool, k=min(count, len(ordered_pool)))
+    details = json.dumps({
+        "method": "python_random_seeded_sha256",
+        "pool_count": len(ordered_pool),
+        "pool_sha256": pool_hash,
+        "seed": seed,
+        "winners": chosen
+    }, ensure_ascii=False, separators=(",", ":"))
+    log_giveaway_event(gid, "fair_draw" if draw_type == "initial" else "fair_reroll", details)
+    return chosen
+
 
 
 async def ensure_sub_target_displays(bot: Bot, gid: int) -> None:
@@ -982,7 +1023,7 @@ async def finish_timed(bot: Bot, gid: int):
     users = db.execute("SELECT user_id FROM participants WHERE giveaway_id=?", (gid,)).fetchall()
     # У всех участников одинаковый шанс на победу.
     pool = [row["user_id"] for row in users]
-    chosen = random.sample(pool, k=min(ga["winners_cnt"], len(pool)))
+    chosen = audited_draw(gid, pool, ga["winners_cnt"], "initial")
 
     claim_minutes = int(ga.get("claim_minutes") or 0)
     for uid in chosen:
@@ -1012,7 +1053,7 @@ async def finish_timed(bot: Bot, gid: int):
         db.commit()
     for uid in chosen:
         try:
-            await bot.send_message(uid, "🎉 Поздравляем! Вы победили в розыгрыше. С вами свяжутся организаторы.")
+            await bot.send_message(uid, "🎉 Поздравляем! Вы победили в розыгрыше. Нажмите кнопку ниже, чтобы связаться с организатором.", reply_markup=winner_contact_keyboard(get_ga(gid)))
         except Exception:
             log.exception("Не удалось уведомить победителя %s розыгрыша #%s", uid, gid)
 
@@ -1052,7 +1093,7 @@ async def reroll_winners(bot: Bot, gid: int) -> tuple[bool, str, list[int]]:
             return False, "Больше нет участников для выбора: остальные уже были победителями.", []
 
         pool = [row["user_id"] for row in candidates]
-        chosen = random.sample(pool, k=min(len(current), len(pool)))
+        chosen = audited_draw(gid, pool, len(current), "reroll")
         db.execute("UPDATE participants SET is_winner=0 WHERE giveaway_id=?", (gid,))
         db.executemany(
             "UPDATE participants SET is_winner=1 WHERE giveaway_id=? AND user_id=?",
@@ -1278,6 +1319,16 @@ async def winner_claim_callback(cb: CallbackQuery, bot: Bot):
         "чтобы договориться о его получении.",
         show_alert=True
     )
+    try:
+        contact_kb = winner_contact_keyboard(ga)
+        if contact_kb:
+            await bot.send_message(
+                cb.from_user.id,
+                f"🎉 Подтверждение получения приза по конкурсу #{gid} принято. Свяжитесь с организатором:",
+                reply_markup=contact_kb
+            )
+    except Exception:
+        log.exception("Не удалось отправить победителю ссылку на организатора конкурса #%s", gid)
 
     # Когда все победители подтвердили, меняем кнопку в общем посте.
     # При нескольких победителях кнопка остаётся активной, пока не подтвердится каждый.
@@ -1476,12 +1527,12 @@ async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address:
     existing_user = db.execute("SELECT user_id FROM participants WHERE giveaway_id=? AND user_id=?",
                                (gid, user.id)).fetchone()
     if existing_user:
-        return await send_func("✅ <b>Вы уже участвуете в этом розыгрыше!</b>\n\nЖелаем удачи!", back_kb)
+        return await send_func("✅ <b>Вы уже участвуете в этом розыгрыше!</b>\n\nЖелаем удачи!", participant_keyboard(ga))
 
     # Анти-мультиаккаунт: проверка по Device UUID (обходит VPN и смену сетей)
     if device_id:
-        dup_dev = db.execute("SELECT user_id FROM participants WHERE giveaway_id=? AND device_id=? AND user_id!=?",
-                             (gid, device_id, user.id)).fetchone()
+        dup_dev = db.execute("SELECT user_id FROM participants WHERE giveaway_id=? AND device_id=? AND user_id!=? UNION ALL SELECT user_id FROM participant_withdrawals WHERE giveaway_id=? AND device_id=? AND user_id!=? LIMIT 1",
+                             (gid, device_id, user.id, gid, device_id, user.id)).fetchone()
         if dup_dev:
             log.warning("Блокировка мультиаккаунта по Device ID: user %s с device %s уже участвовал как user %s в розыгрыше #%s",
                         user.id, device_id, dup_dev["user_id"], gid)
@@ -1489,7 +1540,7 @@ async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address:
 
     # UUID — основной идентификатор. IP применяется только как резерв, если UUID отсутствует.
     if not device_id and ip_address:
-        dup_ip = db.execute("SELECT user_id FROM participants WHERE giveaway_id=? AND ip_address=? AND user_id!=?", (gid, ip_address, user.id)).fetchone()
+        dup_ip = db.execute("SELECT user_id FROM participants WHERE giveaway_id=? AND ip_address=? AND user_id!=? UNION ALL SELECT user_id FROM participant_withdrawals WHERE giveaway_id=? AND ip_address=? AND user_id!=? LIMIT 1", (gid, ip_address, user.id, gid, ip_address, user.id)).fetchone()
         if dup_ip:
             log.warning("Резервная блокировка мультиаккаунта по IP: user %s уже участвовал как user %s в розыгрыше #%s", user.id, dup_ip["user_id"], gid)
             return await send_func("❌ <b>Использование других аккаунтов для увеличения шансов победы запрещено.</b>", back_kb)
@@ -1503,7 +1554,7 @@ async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address:
                        (gid, user.id, user.full_name, now_ts(), ip_address, device_id))
             db.execute("UPDATE giveaways SET status='finished' WHERE id=?", (gid,))
             db.commit()
-        await send_func("🎉 <b>Поздравляем! Вы нажали первым и ПОБЕДИЛИ!</b>", back_kb)
+        await send_func("🎉 <b>Поздравляем! Вы нажали первым и ПОБЕДИЛИ!</b>\n\nНажмите кнопку ниже, чтобы связаться с организатором.", winner_contact_keyboard(ga))
         if not await publish_results_post(bot, gid):
             db.execute("UPDATE giveaways SET status='results_pending' WHERE id=?", (gid,))
             db.commit()
@@ -1524,7 +1575,7 @@ async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address:
     log_giveaway_event(gid, "participant_joined", "user_id=" + str(user.id))
     current_cnt = count_participants(gid)
     if ga["max_participants"] and current_cnt >= ga["max_participants"]:
-        await send_func("✅ <b>Вы успешно зарегистрировались!</b>\n\nЛимит участников набран, подводим итоги!", back_kb)
+        await send_func("✅ <b>Вы успешно зарегистрировались!</b>\n\nЛимит участников набран, подводим итоги!", participant_keyboard(ga))
         await finish_timed(bot, gid)
         return
 
@@ -1533,9 +1584,36 @@ async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address:
     except Exception:
         targets = {}
     if targets:
-        await send_func("✅ <b>Вы участвуете в розыгрыше!</b>\n\n🏁 Итоги будут подведены только после достижения заданного количества подписчиков.", back_kb)
+        await send_func("✅ <b>Вы участвуете в розыгрыше!</b>\n\n🏁 Итоги будут подведены только после достижения заданного количества подписчиков.", participant_keyboard(ga))
     else:
-        await send_func(f"✅ <b>Вы участвуете в розыгрыше!</b>\n\n⏰ Итоги: <b>{fmt_ts(ga['end_at'])}</b>", back_kb)
+        await send_func(f"✅ <b>Вы участвуете в розыгрыше!</b>\n\n⏰ Итоги: <b>{fmt_ts(ga['end_at'])}</b>", participant_keyboard(ga))
+
+
+@router.callback_query(F.data.startswith("leave:"))
+async def on_leave(cb: CallbackQuery, bot: Bot):
+    try:
+        gid = int(cb.data.split(":", 1)[1])
+    except (ValueError, IndexError):
+        return await cb.answer("Некорректный конкурс.", show_alert=True)
+    ga = get_ga(gid)
+    if not ga or ga.get("status") != "active":
+        return await cb.answer("Отменить участие уже нельзя: конкурс завершён или закрыт.", show_alert=True)
+    row = db.execute(
+        "SELECT device_id,ip_address,is_winner FROM participants WHERE giveaway_id=? AND user_id=?",
+        (gid, cb.from_user.id)
+    ).fetchone()
+    if not row:
+        return await cb.answer("Вы уже не участвуете в этом конкурсе.", show_alert=True)
+    if row.get("is_winner"):
+        return await cb.answer("Победитель не может отменить участие после выбора.", show_alert=True)
+    db.execute(
+        "INSERT OR REPLACE INTO participant_withdrawals(giveaway_id,user_id,device_id,ip_address,withdrawn_at) VALUES(?,?,?,?,?)",
+        (gid, cb.from_user.id, row.get("device_id") or "", row.get("ip_address") or "", now_ts())
+    )
+    db.execute("DELETE FROM participants WHERE giveaway_id=? AND user_id=?", (gid, cb.from_user.id))
+    db.commit()
+    log_giveaway_event(gid, "participant_withdrew", "user_id=" + str(cb.from_user.id))
+    await cb.answer("Вы вышли из конкурса. Повторно вступить можно, пока он открыт.", show_alert=True)
 
 
 @router.callback_query(F.data.startswith("join:"))
