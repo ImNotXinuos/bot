@@ -845,12 +845,21 @@ async def publish_results_post(bot: Bot, gid: int):
             f"Конкурс завершён, но участников не было 😔"
         )
 
+    # Кнопка подтверждения находится прямо в публичном посте итогов.
+    pending_claims = db.execute(
+        "SELECT COUNT(*) AS c FROM winner_claims WHERE giveaway_id=? AND status='pending'",
+        (gid,)
+    ).fetchone()["c"]
+    keyboard_rows = []
+    if pending_claims:
+        keyboard_rows.append([InlineKeyboardButton(
+            text="🎁 Подтвердить получение приза",
+            callback_data=f"claim:{gid}:yes"
+        )])
     post_link = get_channel_or_post_link(ga)
-    results_kb = None
     if post_link:
-        results_kb = InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="📌 Перейти к конкурсу", url=post_link)
-        ]])
+        keyboard_rows.append([InlineKeyboardButton(text="📌 Перейти к конкурсу", url=post_link)])
+    results_kb = InlineKeyboardMarkup(inline_keyboard=keyboard_rows) if keyboard_rows else None
 
     # Картинка итогов прикрепляется ТОЛЬКО для розыгрышей владельца (в чужих каналах пост текстовый)
     photo_source = (RESULTS_PHOTO or DEFAULT_RESULTS_PHOTO) if is_owner_giveaway else None
@@ -990,21 +999,7 @@ async def finish_timed(bot: Bot, gid: int):
     log_giveaway_event(gid, "finished", "winner_count=" + str(len(chosen)))
 
     if claim_minutes > 0 and chosen:
-        for uid in chosen:
-            try:
-                claim_kb = InlineKeyboardMarkup(inline_keyboard=[[
-                    InlineKeyboardButton(text="🎁 Подтвердить получение приза", callback_data=f"claim:{gid}:yes")
-                ]])
-                await bot.send_message(
-                    uid,
-                    f"🎉 Поздравляем! Вы победили в розыгрыше #{gid}.\n"
-                    f"Подтвердите получение приза в течение {claim_minutes} мин. "
-                    "Итоги конкурса уже опубликованы; если вы не подтвердите получение, будет выбран следующий участник.",
-                    reply_markup=claim_kb
-                )
-            except Exception:
-                log.exception("Не удалось уведомить победителя %s розыгрыша #%s", uid, gid)
-        # Публикуем итоги сразу по наступлении времени завершения.
+        # Победитель подтверждает получение приза кнопкой в публичном посте итогов.
         if not await publish_results_post(bot, gid):
             db.execute("UPDATE giveaways SET status='results_pending' WHERE id=?", (gid,))
             db.commit()
@@ -1260,29 +1255,53 @@ async def winner_claim_callback(cb: CallbackQuery, bot: Bot):
         _, raw_gid, action = cb.data.split(":")
         gid = int(raw_gid)
     except Exception:
-        return await cb.answer("Некорректная кнопка.", show_alert=True)
+        return await cb.answer()
     if action != "yes":
         return await cb.answer()
+
     ga = get_ga(gid)
     if not ga or ga["status"] not in ("claim_pending", "results_pending"):
-        return await cb.answer("Подтверждение по этому конкурсу уже закрыто.", show_alert=True)
+        return await cb.answer()
+
+    # Подтверждение принимается только от текущего победителя.
     row = db.execute(
         "SELECT status,due_at FROM winner_claims WHERE giveaway_id=? AND user_id=?",
         (gid, cb.from_user.id)
     ).fetchone()
-    if not row:
-        return await cb.answer("Для вас нет подтверждения по этому конкурсу.", show_alert=True)
-    if row["status"] == "confirmed":
-        return await cb.answer("Получение приза уже подтверждено.")
-    if row["status"] != "pending" or row["due_at"] < now_ts():
-        return await cb.answer("Срок подтверждения истёк.", show_alert=True)
-    db.execute(
-        "UPDATE winner_claims SET status='confirmed' WHERE giveaway_id=? AND user_id=? AND status='pending'",
-        (gid, cb.from_user.id)
+    if not row or row["status"] != "pending" or row["due_at"] < now_ts():
+        # Посторонним пользователям не показываем никаких уведомлений.
+        return await cb.answer()
+
+    updated = db.execute(
+        "UPDATE winner_claims SET status='confirmed' "
+        "WHERE giveaway_id=? AND user_id=? AND status='pending' AND due_at>=?",
+        (gid, cb.from_user.id, now_ts())
     )
     db.commit()
-    await cb.message.edit_text(f"✅ Получение приза по конкурсу #{gid} подтверждено. Поздравляем!")
-    await cb.answer("Подтверждено!")
+    if updated.rowcount != 1:
+        return await cb.answer()
+
+    owner_id = int(ga.get("created_by") or OWNER_ID)
+    contact_kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="✉️ Написать владельцу канала", url=f"tg://user?id={owner_id}")
+    ]])
+    try:
+        await bot.send_message(
+            cb.from_user.id,
+            f"✅ Вы подтвердили получение приза в розыгрыше #{gid}!\n\n"
+            "Чтобы получить приз, напишите владельцу канала по кнопке ниже.",
+            reply_markup=contact_kb
+        )
+    except Exception:
+        await cb.answer(
+            "Подтверждение принято! Откройте личный чат с ботом и нажмите /start, "
+            "затем напишите владельцу канала.",
+            show_alert=True
+        )
+        await complete_claim_flow(bot, gid)
+        return
+
+    await cb.answer("Получение приза подтверждено!")
     await complete_claim_flow(bot, gid)
 
 
@@ -1357,19 +1376,7 @@ async def expire_winner_claims(bot: Bot):
             )
         except Exception:
             pass
-        if candidate:
-            try:
-                kb_claim = InlineKeyboardMarkup(inline_keyboard=[[
-                    InlineKeyboardButton(text="🎁 Подтвердить получение приза", callback_data=f"claim:{gid}:yes")
-                ]])
-                await bot.send_message(
-                    candidate["user_id"],
-                    f"🎉 Вас выбрали новым победителем конкурса #{gid}! "
-                    f"Подтвердите получение приза в течение {minutes} мин.",
-                    reply_markup=kb_claim
-                )
-            except Exception:
-                log.exception("Не удалось отправить запрос подтверждения новому победителю #%s", gid)
+        # Замена также подтверждается кнопкой в публичном посте итогов.
 
     for gid in touched_giveaways:
         await complete_claim_flow(bot, gid)
