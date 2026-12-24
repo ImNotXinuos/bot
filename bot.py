@@ -42,6 +42,7 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     Message,
     MenuButtonDefault,
+    BotCommand,
 )
 try:
     from dotenv import load_dotenv
@@ -1001,12 +1002,22 @@ HELP = """
 3. Бот попросит ссылку или @username вашего канала и опубликует пост туда.
 
 <b>Команды:</b>
-/new — создать розыгрыш
-/list — ваши активные розыгрыши
-/finish — подвести итоги розыгрыша досрочно
-/reroll — повторно выбрать победителей завершённого розыгрыша
-/cancel — отменить розыгрыш
-/stop — отменить создание"""
+/pomosh — показать эту справку
+/sozdat — создать розыгрыш
+/spisok — ваши активные розыгрыши
+/itogi 3 — досрочно подвести итоги розыгрыша №3
+/povtor 3 — заново выбрать победителей розыгрыша №3
+/otmena 3 — отменить розыгрыш №3
+/stop — остановить создание розыгрыша
+/moiid — показать ваш Telegram ID
+
+<b>Старые названия тоже работают:</b> /help, /new, /list, /finish, /reroll, /cancel, /myid"""
+
+
+@router.message(Command("help", "pomosh"))
+async def help_cmd(m: Message, state: FSMContext):
+    await state.clear()
+    await m.answer(HELP)
 
 
 @router.message(CommandStart())
@@ -1025,7 +1036,7 @@ async def start(m: Message, bot: Bot, state: FSMContext):
     await m.answer(HELP)
 
 
-@router.message(Command("myid"))
+@router.message(Command("myid", "moiid"))
 async def cmd_myid(m: Message):
     uid = m.from_user.id
     await m.answer(f"🆔 Ваш Telegram ID: <code>{uid}</code>\n\nСкопируйте его и укажите в Render в переменной <code>OWNER_ID</code>, чтобы картинка в итогах была только в ваших розыгрышах.")
@@ -1037,7 +1048,7 @@ async def stop(m: Message, state: FSMContext):
     await m.answer("Создание розыгрыша отменено.")
 
 
-@router.message(Command("new"))
+@router.message(Command("new", "sozdat"))
 async def new(m: Message, state: FSMContext):
     await state.clear()
     await state.set_state(New.channel)
@@ -1047,7 +1058,7 @@ async def new(m: Message, state: FSMContext):
                    "<i>⚠️ Бот должен быть предварительно добавлен в этот канал администратором с правом публикации!</i>")
 
 
-@router.message(Command("list"))
+@router.message(Command("list", "spisok"))
 async def list_ga(m: Message, state: FSMContext):
     await state.clear()
     uid = m.from_user.id
@@ -1069,7 +1080,7 @@ async def list_ga(m: Message, state: FSMContext):
     await m.answer("\n".join(lines))
 
 
-@router.message(Command("finish"))
+@router.message(Command("finish", "itogi"))
 async def finish_cmd(m: Message, bot: Bot, state: FSMContext):
     await state.clear()
     uid = m.from_user.id
@@ -1094,7 +1105,7 @@ async def finish_cmd(m: Message, bot: Bot, state: FSMContext):
     await m.answer(f"🏁 Итоги розыгрыша #{gid} подведены досрочно.")
 
 
-@router.message(Command("reroll"))
+@router.message(Command("reroll", "povtor"))
 async def reroll_cmd(m: Message, bot: Bot, state: FSMContext):
     await state.clear()
     uid = m.from_user.id
@@ -1115,7 +1126,7 @@ async def reroll_cmd(m: Message, bot: Bot, state: FSMContext):
     await m.answer(("✅ " if ok else "⚠️ ") + html.escape(message))
 
 
-@router.message(Command("cancel"))
+@router.message(Command("cancel", "otmena"))
 async def cancel_cmd(m: Message, bot: Bot, state: FSMContext):
     await state.clear()
     uid = m.from_user.id
@@ -1621,6 +1632,16 @@ async def main():
     BOT_USERNAME = me.username or ""
     # Сбрасываем старую кнопку Web App в меню Telegram.
     await bot.set_chat_menu_button(menu_button=MenuButtonDefault())
+    await bot.set_my_commands([
+        BotCommand(command="pomosh", description="Показать справку"),
+        BotCommand(command="sozdat", description="Создать розыгрыш"),
+        BotCommand(command="spisok", description="Мои активные розыгрыши"),
+        BotCommand(command="itogi", description="Досрочно подвести итоги"),
+        BotCommand(command="povtor", description="Повторно выбрать победителей"),
+        BotCommand(command="otmena", description="Отменить розыгрыш"),
+        BotCommand(command="stop", description="Остановить создание розыгрыша"),
+        BotCommand(command="moiid", description="Показать мой Telegram ID"),
+    ])
     dp = Dispatcher()
     dp.include_router(router)
     scheduler_task = asyncio.create_task(scheduler(bot))
