@@ -600,7 +600,7 @@ async def reroll_winners(bot: Bot, gid: int) -> tuple[bool, str, list[int]]:
     ga = get_ga(gid)
     if not ga:
         return False, "Розыгрыш не найден.", []
-    if ga["status"] not in ("finished", "results_pending"):
+    if ga["status"] != "finished":
         return False, "Повторный розыгрыш доступен только после подведения итогов.", []
 
     db.execute("BEGIN IMMEDIATE")
