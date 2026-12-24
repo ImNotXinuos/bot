@@ -67,7 +67,7 @@ OWNER_ID_RAW = os.getenv("OWNER_ID", "8032155670").strip()
 OWNER_ID = int(OWNER_ID_RAW) if OWNER_ID_RAW.isdigit() else 8032155670  # Telegram ID владельца бота
 
 if not BOT_TOKEN:
-    raise SystemExit("Заполните BOT_TOKEN в переменных окружения на Render!")
+    raise SystemExit("Заполните BOT_TOKEN в переменных окружения на хостинге!")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("giveaway")
@@ -182,6 +182,52 @@ async def web_action(request):
         return web.json_response({"ok": True, "message": "Конкурс отменён"})
     raise web.HTTPNotFound(text="Неизвестное действие")
 
+async def web_templates(request):
+    uid = int(request["tg_user"]["id"])
+    rows = db.execute("SELECT id,name,settings_json,created_at FROM giveaway_templates WHERE owner_id=? ORDER BY id DESC LIMIT 100", (uid,)).fetchall()
+    items = []
+    for row in rows:
+        try:
+            settings = json.loads(row["settings_json"] or "{}")
+        except Exception:
+            settings = {}
+        items.append({"id": row["id"], "name": row["name"], "settings": settings, "created_at": row["created_at"]})
+    return web.json_response({"ok": True, "items": items})
+
+
+async def web_template_save(request):
+    uid = int(request["tg_user"]["id"])
+    gid = int(request.match_info["gid"])
+    ga = await web_owned_giveaway(request, gid)
+    data = await request.json()
+    name = str(data.get("name") or "").strip()[:60]
+    if not name:
+        raise web.HTTPBadRequest(text="Укажите название шаблона")
+    settings = {
+        "channel_id": ga.get("channel_id") or "",
+        "kind": ga.get("kind") or "normal",
+        "text": ga.get("text") or "",
+        "photo": ga.get("photo") or "",
+        "button": ga.get("button") or "Участвовать",
+        "winners_cnt": int(ga.get("winners_cnt") or 1),
+        "max_participants": ga.get("max_participants"),
+        "extra_channels": ga.get("extra_channels") or "",
+        "sub_targets_json": ga.get("sub_targets_json") or ""
+    }
+    db.execute("INSERT INTO giveaway_templates(owner_id,name,settings_json,created_at) VALUES(?,?,?,?)",
+               (uid, name, json.dumps(settings, ensure_ascii=False), now_ts()))
+    db.commit()
+    return web.json_response({"ok": True})
+
+
+async def web_template_delete(request):
+    uid = int(request["tg_user"]["id"])
+    template_id = int(request.match_info["template_id"])
+    db.execute("DELETE FROM giveaway_templates WHERE id=? AND owner_id=?", (template_id, uid))
+    db.commit()
+    return web.json_response({"ok": True})
+
+
 async def web_blacklist(request):
     uid = int(request["tg_user"]["id"])
     rows = db.execute("SELECT user_id,name,created_at FROM blocked_participants WHERE owner_id=? ORDER BY created_at DESC LIMIT 300", (uid,)).fetchall()
@@ -240,6 +286,9 @@ async def start_webapp(bot):
     app.router.add_get("/api/giveaways/{gid}/export", web_export)
     app.router.add_get("/api/giveaways/{gid}/events", web_events)
     app.router.add_post("/api/giveaways/{gid}/{action}", web_action)
+    app.router.add_get("/api/templates", web_templates)
+    app.router.add_post("/api/giveaways/{gid}/template", web_template_save)
+    app.router.add_delete("/api/templates/{template_id}", web_template_delete)
     app.router.add_get("/api/blacklist", web_blacklist)
     app.router.add_post("/api/blacklist", web_blacklist_add)
     app.router.add_delete("/api/blacklist/{user_id}", web_blacklist_delete)
@@ -335,6 +384,10 @@ CREATE TABLE IF NOT EXISTS blocked_participants (
 CREATE TABLE IF NOT EXISTS giveaway_events (
  id INTEGER PRIMARY KEY AUTOINCREMENT, giveaway_id INTEGER NOT NULL,
  event_type TEXT NOT NULL, details TEXT DEFAULT '', created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS giveaway_templates (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL, name TEXT NOT NULL,
+ settings_json TEXT NOT NULL, created_at INTEGER NOT NULL
 );
 """)
 db.commit()
