@@ -922,6 +922,68 @@ async def finish_timed(bot: Bot, gid: int):
             log.exception("Не удалось уведомить победителя %s розыгрыша #%s", uid, gid)
 
 
+@router.callback_query(F.data.startswith("claim:"))
+async def winner_claim_callback(cb: CallbackQuery):
+    try:
+        _, raw_gid, action = cb.data.split(":")
+        gid = int(raw_gid)
+    except Exception:
+        return await cb.answer("Некорректная кнопка.", show_alert=True)
+    if action != "yes":
+        return await cb.answer()
+    row = db.execute("SELECT status,due_at FROM winner_claims WHERE giveaway_id=? AND user_id=?", (gid, cb.from_user.id)).fetchone()
+    if not row:
+        return await cb.answer("Для вас нет подтверждения по этому конкурсу.", show_alert=True)
+    if row["status"] == "confirmed":
+        return await cb.answer("Получение приза уже подтверждено.")
+    if row["status"] != "pending" or row["due_at"] < now_ts():
+        return await cb.answer("Срок подтверждения истёк.", show_alert=True)
+    db.execute("UPDATE winner_claims SET status='confirmed' WHERE giveaway_id=? AND user_id=? AND status='pending'", (gid, cb.from_user.id))
+    db.commit()
+    await cb.message.edit_text(f"✅ Получение приза по конкурсу #{gid} подтверждено. Поздравляем!")
+    await cb.answer("Подтверждено!")
+
+
+async def expire_winner_claims(bot: Bot):
+    expired = db.execute("SELECT giveaway_id,user_id FROM winner_claims WHERE status='pending' AND due_at<=? ORDER BY due_at LIMIT 50", (now_ts(),)).fetchall()
+    for claim in expired:
+        gid, old_uid = claim["giveaway_id"], claim["user_id"]
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            current = db.execute("SELECT status FROM winner_claims WHERE giveaway_id=? AND user_id=?", (gid, old_uid)).fetchone()
+            if not current or current["status"] != "pending":
+                db.rollback()
+                continue
+            db.execute("UPDATE winner_claims SET status='expired' WHERE giveaway_id=? AND user_id=?", (gid, old_uid))
+            db.execute("UPDATE participants SET is_winner=0 WHERE giveaway_id=? AND user_id=?", (gid, old_uid))
+            db.execute("INSERT OR IGNORE INTO reroll_exclusions(giveaway_id,user_id) VALUES(?,?)", (gid, old_uid))
+            candidate = db.execute("SELECT user_id FROM participants WHERE giveaway_id=? AND user_id NOT IN (SELECT user_id FROM reroll_exclusions WHERE giveaway_id=?) ORDER BY RANDOM() LIMIT 1", (gid, gid)).fetchone()
+            if candidate:
+                new_uid = candidate["user_id"]
+                db.execute("UPDATE participants SET is_winner=1 WHERE giveaway_id=? AND user_id=?", (gid, new_uid))
+                db.execute("INSERT OR IGNORE INTO reroll_exclusions(giveaway_id,user_id) VALUES(?,?)", (gid, new_uid))
+                ga = get_ga(gid)
+                minutes = max(1, int((ga or {}).get("claim_minutes") or 1))
+                db.execute("INSERT OR REPLACE INTO winner_claims(giveaway_id,user_id,due_at,status,created_at) VALUES(?,?,?,'pending',?)", (gid, new_uid, now_ts()+minutes*60, now_ts()))
+            db.commit()
+        except Exception:
+            db.rollback()
+            log.exception("Не удалось заменить неподтвердившего победителя в конкурсе #%s", gid)
+            continue
+        replacement = candidate["user_id"] if candidate else "none"
+        log_giveaway_event(gid, "winner_claim_expired", f"user_id={old_uid}; replacement={replacement}")
+        try:
+            await bot.send_message(old_uid, f"⌛ Срок подтверждения приза по конкурсу #{gid} истёк. Выбрали следующего участника.")
+        except Exception:
+            pass
+        if candidate:
+            try:
+                kb_claim = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🎁 Подтвердить получение приза", callback_data=f"claim:{gid}:yes")]])
+                await bot.send_message(candidate["user_id"], f"🎉 Вас выбрали новым победителем конкурса #{gid}! Подтвердите получение приза в течение {minutes} мин.", reply_markup=kb_claim)
+            except Exception:
+                log.exception("Не удалось отправить запрос подтверждения новому победителю #%s", gid)
+
+
 async def reroll_winners(bot: Bot, gid: int) -> tuple[bool, str, list[int]]:
     """Выбирает новых победителей, исключая всех победителей предыдущих попыток."""
     ga = get_ga(gid)
@@ -1055,6 +1117,10 @@ async def scheduler(bot: Bot):
     """Планировщик: проверяет пороги часто и параллельно, затем завершает конкурс."""
     while True:
         t = now_ts()
+        try:
+            await expire_winner_claims(bot)
+        except Exception:
+            log.exception('Ошибка обработки подтверждений победителей')
         for ga in db.execute(
             "SELECT id FROM giveaways WHERE status='scheduled' AND post_at<=?", (t,)
         ).fetchall():
