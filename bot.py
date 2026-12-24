@@ -83,7 +83,7 @@ WEBAPP_URL = os.getenv("WEBAPP_URL", "").strip()
 if WEBAPP_URL and "://" not in WEBAPP_URL:
     WEBAPP_URL = "https://" + WEBAPP_URL
 WEBAPP_HOST = os.getenv("WEBAPP_HOST", "0.0.0.0").strip()
-WEBAPP_PORT = int(os.getenv("PORT", os.getenv("WEBAPP_PORT", "10000")))
+WEBAPP_PORT = int(os.getenv("SERVER_PORT", os.getenv("PORT", os.getenv("WEBAPP_PORT", "10000"))))
 
 def validate_telegram_init_data(init_data: str):
     """Проверка подписи Telegram Mini App initData по Bot Token."""
@@ -2244,7 +2244,9 @@ async def main():
     try:
         me = await bot.get_me()
         BOT_USERNAME = me.username or ""
-        # Открываем Mini App из меню Telegram, если WEBAPP_URL задан.
+        # Сначала запускаем веб-сервер на основном порту BotHost,
+        # затем регистрируем ссылку Mini App в Telegram.
+        web_runner = await start_webapp(bot)
         if WEBAPP_URL:
             from aiogram.types import MenuButtonWebApp, WebAppInfo
             await bot.set_chat_menu_button(
@@ -2270,7 +2272,6 @@ async def main():
         dp = Dispatcher()
         dp.include_router(router)
         scheduler_task = asyncio.create_task(scheduler(bot))
-        web_runner = await start_webapp(bot)
         await dp.start_polling(bot)
     finally:
         if web_runner is not None:
