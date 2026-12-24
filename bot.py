@@ -349,6 +349,39 @@ async def web_edit_giveaway(request):
         end_at = int(data.get("end_at") or 0) or None
     except (TypeError, ValueError):
         raise web.HTTPBadRequest(text="Проверьте количество победителей, лимит и дату итогов")
+    post_at = int(ga.get("post_at") or now_ts())
+    raw_post = str(data.get("post_at") or "").strip()
+    if ga["status"] == "scheduled" and raw_post:
+        try:
+            post_dt = datetime.fromisoformat(raw_post)
+            if post_dt.tzinfo is None:
+                post_dt = post_dt.replace(tzinfo=TZ)
+            post_at = int(post_dt.timestamp())
+        except ValueError:
+            raise web.HTTPBadRequest(text="Некорректная дата публикации")
+        if post_at <= now_ts():
+            raise web.HTTPBadRequest(text="Дата публикации должна быть в будущем")
+    targets = {}
+    raw_targets = str(data.get("sub_targets") or "").strip()
+    if raw_targets:
+        for entry in re.split(r"[,;\\n]+", raw_targets):
+            entry = entry.strip()
+            if not entry:
+                continue
+            match = re.fullmatch(r"([^=\\s]+)\\s*=\\s*(\\d+)", entry)
+            if not match or int(match.group(2)) < 1:
+                raise web.HTTPBadRequest(text="Пороги укажите в формате @channel=1000")
+            target_channel, target_count = match.group(1), int(match.group(2))
+            if target_channel not in [str(ga["channel_id"])] + new_channels:
+                raise web.HTTPBadRequest(text=f"Канал {target_channel} должен быть основным или дополнительным")
+            try:
+                chat = await bot.get_chat(target_channel)
+            except Exception:
+                raise web.HTTPBadRequest(text=f"Не удалось получить канал порога {target_channel}")
+            targets[str(chat.id)] = {"target_count": target_count, "reached": False,
+                                     "display": ("@" + chat.username) if chat.username else (chat.title or target_channel)}
+    elif ga.get("sub_targets_json") and not raw_targets:
+        targets = {}
     if photo and photo.startswith("upload:"):
         try:
             upload_id = int(photo.split(":", 1)[1])
@@ -391,10 +424,13 @@ async def web_edit_giveaway(request):
         raise web.HTTPBadRequest(text="Нельзя установить лимит меньше текущего числа участников")
     if ga["kind"] == "normal" and (not end_at or end_at <= now_ts()):
         raise web.HTTPBadRequest(text="Дата итогов должна быть в будущем")
-    # Основной канал остаётся неизменным; редактируются только дополнительные площадки.
+    if end_at and end_at <= post_at:
+        raise web.HTTPBadRequest(text="Итоги должны быть позже публикации")
+    # Основной канал остаётся неизменным; редактируются дополнительные площадки и пороги.
     db.execute(
-        "UPDATE giveaways SET text=?,button=?,winners_cnt=?,max_participants=?,end_at=?,photo=?,extra_channels=? WHERE id=?",
-        (body, button, winners, max_participants, end_at, photo, " ".join(new_channels), gid)
+        "UPDATE giveaways SET text=?,button=?,winners_cnt=?,max_participants=?,end_at=?,post_at=?,photo=?,extra_channels=?,sub_targets_json=? WHERE id=?",
+        (body, button, winners, max_participants, end_at, post_at, photo, " ".join(new_channels),
+         json.dumps(targets, ensure_ascii=False) if targets else "", gid)
     )
     db.commit()
     updated = get_ga(gid)
