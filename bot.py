@@ -400,11 +400,11 @@ async def web_edit_giveaway(request):
     targets = {}
     raw_targets = str(data.get("sub_targets") or "").strip()
     if raw_targets:
-        for entry in re.split(r"[,;\\n]+", raw_targets):
+        for entry in re.split(r"[,;\n]+", raw_targets):
             entry = entry.strip()
             if not entry:
                 continue
-            match = re.fullmatch(r"([^=\\s]+)\\s*=\\s*(\\d+)", entry)
+            match = re.fullmatch(r"([^=\s]+)\s*=\s*(\d+)", entry)
             if not match or int(match.group(2)) < 1:
                 raise web.HTTPBadRequest(text="Пороги укажите в формате @channel=1000")
             target_channel, target_count = match.group(1), int(match.group(2))
@@ -607,7 +607,7 @@ async def web_create_giveaway(request):
     bot = request.app["bot"]
     # Проверяем основной и все дополнительные каналы до записи конкурса.
     extra_channels = []
-    for item in re.split(r"[,\\s]+", str(data.get("extra_channels") or "").strip()):
+    for item in re.split(r"[,\s]+", str(data.get("extra_channels") or "").strip()):
         item = item.strip()
         if item and item != channel and item not in extra_channels:
             extra_channels.append(item)
