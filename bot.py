@@ -123,6 +123,40 @@ async def web_me(request):
     u = request["tg_user"]
     return web.json_response({"ok": True, "user": {"id": int(u["id"]), "name": " ".join(x for x in [u.get("first_name",""), u.get("last_name","")] if x).strip() or "Пользователь", "username": u.get("username")}})
 
+async def web_profile(request):
+    uid = int(request["tg_user"]["id"])
+    summary = db.execute(
+        """SELECT COUNT(*) AS participated,
+                  COALESCE(SUM(is_winner), 0) AS wins
+           FROM participants WHERE user_id=?""",
+        (uid,)
+    ).fetchone()
+    referrals = db.execute(
+        "SELECT COUNT(*) AS c FROM giveaway_referrals WHERE referrer_user_id=?",
+        (uid,)
+    ).fetchone()["c"]
+    recent = db.execute(
+        """SELECT p.giveaway_id, p.is_winner, p.joined_at,
+                  g.text, g.status,
+                  (SELECT COUNT(*) FROM giveaway_referrals r
+                   WHERE r.giveaway_id=p.giveaway_id AND r.referrer_user_id=p.user_id) AS referrals
+           FROM participants p
+           LEFT JOIN giveaways g ON g.id=p.giveaway_id
+           WHERE p.user_id=?
+           ORDER BY p.joined_at DESC LIMIT 10""",
+        (uid,)
+    ).fetchall()
+    return web.json_response({
+        "ok": True,
+        "stats": {
+            "participated": int(summary["participated"] or 0),
+            "wins": int(summary["wins"] or 0),
+            "referrals": int(referrals or 0)
+        },
+        "recent": recent
+    })
+
+
 async def web_giveaways(request):
     uid = int(request["tg_user"]["id"])
     rows = db.execute(
@@ -342,6 +376,7 @@ async def start_webapp(bot):
     app.router.add_get("/", web_dashboard)
     app.router.add_get("/health", web_health)
     app.router.add_get("/api/me", web_me)
+    app.router.add_get("/api/profile", web_profile)
     app.router.add_get("/api/giveaways", web_giveaways)
     app.router.add_get("/api/giveaways/{gid}/preview", web_preview)
     app.router.add_get("/api/giveaways/{gid}/export", web_export)
