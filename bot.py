@@ -225,9 +225,9 @@ async def web_create_giveaway(request):
         if not end_at or end_at <= now_ts():
             raise web.HTTPBadRequest(text="Укажите дату итогов в будущем")
     cur = db.execute(
-        "INSERT INTO giveaways(channel_id,kind,text,photo,button,winners_cnt,max_participants,post_at,end_at,status,created_by) VALUES(?,?,?,?,?,?,?,?,?,'scheduled',?)",
+        "INSERT INTO giveaways(channel_id,kind,text,photo,button,winners_cnt,max_participants,post_at,end_at,status,created_by,claim_minutes) VALUES(?,?,?,?,?,?,?,?,?,'scheduled',?,?)",
         (channel, kind, body, str(data.get("photo") or "").strip() or None, button, winners,
-         max_participants, now_ts(), end_at, uid)
+         max_participants, now_ts(), end_at, uid, max(0, min(10080, int(data.get("claim_minutes") or 0))))
     )
     db.commit()
     gid = cur.lastrowid
