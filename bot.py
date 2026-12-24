@@ -72,6 +72,83 @@ if not BOT_TOKEN:
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("giveaway")
 
+
+# ───────────────────────── веб-приложение ─────────────────────────
+from aiohttp import web
+from pathlib import Path
+import urllib.parse
+
+WEBAPP_URL = os.getenv("WEBAPP_URL", "").strip()
+WEBAPP_HOST = os.getenv("WEBAPP_HOST", "0.0.0.0").strip()
+WEBAPP_PORT = int(os.getenv("PORT", os.getenv("WEBAPP_PORT", "10000")))
+
+def validate_telegram_init_data(init_data: str):
+    """Проверка подписи Telegram Mini App initData по Bot Token."""
+    if not init_data or len(init_data) > 8192:
+        return None
+    try:
+        pairs = dict(urllib.parse.parse_qsl(init_data, keep_blank_values=True, strict_parsing=True))
+        received_hash = pairs.pop("hash", "")
+        if not received_hash:
+            return None
+        check_string = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
+        secret_key = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
+        calculated = hmac.new(secret_key, check_string.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(calculated, received_hash):
+            return None
+        auth_date = int(pairs.get("auth_date", "0"))
+        if not auth_date or abs(now_ts() - auth_date) > 86400:
+            return None
+        user = json.loads(pairs.get("user", "{}"))
+        return user if isinstance(user, dict) and user.get("id") else None
+    except Exception:
+        return None
+
+@web.middleware
+async def miniapp_auth(request, handler):
+    if request.path == "/" or request.path.startswith("/assets/") or request.path == "/health":
+        return await handler(request)
+    raw = request.headers.get("Authorization", "")
+    init_data = raw.removeprefix("tma ").strip()
+    user = validate_telegram_init_data(init_data)
+    if not user:
+        return web.json_response({"ok": False, "error": "Telegram authorization required"}, status=401)
+    request["tg_user"] = user
+    return await handler(request)
+
+async def web_health(request):
+    return web.json_response({"status": "ok", "app": "giveaway-miniapp"})
+
+async def web_me(request):
+    u = request["tg_user"]
+    return web.json_response({"ok": True, "user": {"id": int(u["id"]), "name": " ".join(x for x in [u.get("first_name",""), u.get("last_name","")] if x).strip() or "Пользователь", "username": u.get("username")}})
+
+async def web_giveaways(request):
+    uid = int(request["tg_user"]["id"])
+    rows = db.execute(
+        "SELECT g.id,g.channel_id,g.kind,g.text,g.button,g.winners_cnt,g.max_participants,g.end_at,g.status,g.created_by,"
+        "(SELECT COUNT(*) FROM participants p WHERE p.giveaway_id=g.id) AS participants_count "
+        "FROM giveaways g WHERE g.created_by=? ORDER BY g.id DESC LIMIT 100", (uid,)
+    ).fetchall()
+    return web.json_response({"ok": True, "items": rows})
+
+async def web_dashboard(request):
+    return web.FileResponse(Path(__file__).parent / "web" / "index.html")
+
+async def start_webapp():
+    app = web.Application(middlewares=[miniapp_auth])
+    app.router.add_get("/", web_dashboard)
+    app.router.add_get("/health", web_health)
+    app.router.add_get("/api/me", web_me)
+    app.router.add_get("/api/giveaways", web_giveaways)
+    app.router.add_static("/assets/", str(Path(__file__).parent / "web" / "assets"), show_index=False)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, WEBAPP_HOST, WEBAPP_PORT)
+    await site.start()
+    log.info("Mini App web server listening on %s:%s", WEBAPP_HOST, WEBAPP_PORT)
+    return runner
+
 # ───────────────────────── база данных ─────────────────────────
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
 def dict_factory(cursor, row):
@@ -1629,8 +1706,12 @@ async def main():
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     me = await bot.get_me()
     BOT_USERNAME = me.username or ""
-    # Сбрасываем старую кнопку Web App в меню Telegram.
-    await bot.set_chat_menu_button(menu_button=MenuButtonDefault())
+    # Открываем Mini App из меню Telegram, если WEBAPP_URL задан.
+    if WEBAPP_URL:
+        from aiogram.types import MenuButtonWebApp, WebAppInfo
+        await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(text="Кабинет", web_app=WebAppInfo(url=WEBAPP_URL)))
+    else:
+        await bot.set_chat_menu_button(menu_button=MenuButtonDefault())
     await bot.set_my_commands([
         BotCommand(command="pomosh", description="Показать справку"),
         BotCommand(command="sozdat", description="Создать розыгрыш"),
@@ -1643,9 +1724,11 @@ async def main():
     dp = Dispatcher()
     dp.include_router(router)
     scheduler_task = asyncio.create_task(scheduler(bot))
+    web_runner = await start_webapp()
     try:
         await dp.start_polling(bot)
     finally:
+        await web_runner.cleanup()
         scheduler_task.cancel()
         try:
             await scheduler_task
