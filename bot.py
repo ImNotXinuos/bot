@@ -182,7 +182,7 @@ async def web_withdraw_participation(request):
 async def web_giveaways(request):
     uid = int(request["tg_user"]["id"])
     rows = db.execute(
-        "SELECT g.id,g.channel_id,g.kind,g.text,g.button,g.winners_cnt,g.max_participants,g.end_at,g.status,g.created_by,g.claim_minutes,"
+        "SELECT g.id,g.channel_id,g.kind,g.text,g.photo,g.button,g.winners_cnt,g.max_participants,g.end_at,g.status,g.created_by,g.claim_minutes,g.extra_channels,"
         "(SELECT COUNT(*) FROM participants p WHERE p.giveaway_id=g.id) AS participants_count,"
         "(SELECT COUNT(*) FROM winner_claims wc WHERE wc.giveaway_id=g.id) AS claims_count "
         "FROM giveaways g WHERE g.created_by=? ORDER BY g.id DESC LIMIT 100", (uid,)
@@ -433,15 +433,18 @@ async def web_edit_giveaway(request):
             message_id = message_map.get(channel)
             try:
                 if message_id:
-                    if photo_source:
-                        media = photo_source
-                        if isinstance(photo_source, tuple):
-                            media = BufferedInputFile(photo_source[0], filename=photo_source[1])
+                    if photo_source and ga.get("photo"):
+                        media = BufferedInputFile(photo_source[0], filename=photo_source[1]) if isinstance(photo_source, tuple) else photo_source
                         await bot.edit_message_media(
                             chat_id=channel, message_id=message_id,
                             media=InputMediaPhoto(media=media, caption=post_caption(updated), parse_mode=ParseMode.HTML),
                             reply_markup=post_keyboard(updated)
                         )
+                    elif photo_source and not ga.get("photo"):
+                        media = BufferedInputFile(photo_source[0], filename=photo_source[1]) if isinstance(photo_source, tuple) else photo_source
+                        replacement = await bot.send_photo(channel, media, caption=post_caption(updated), reply_markup=post_keyboard(updated))
+                        await bot.delete_message(channel, message_id)
+                        message_map[channel] = replacement.message_id
                     else:
                         await bot.edit_message_text(
                             chat_id=channel, message_id=message_id,
