@@ -134,15 +134,9 @@ async def web_profile(request):
            FROM participants WHERE user_id=?""",
         (uid,)
     ).fetchone()
-    referrals = db.execute(
-        "SELECT COUNT(*) AS c FROM giveaway_referrals WHERE referrer_user_id=?",
-        (uid,)
-    ).fetchone()["c"]
     recent = db.execute(
         """SELECT p.giveaway_id, p.is_winner, p.joined_at,
-                  g.text, g.status,
-                  (SELECT COUNT(*) FROM giveaway_referrals r
-                   WHERE r.giveaway_id=p.giveaway_id AND r.referrer_user_id=p.user_id) AS referrals
+                  g.text, g.status
            FROM participants p
            LEFT JOIN giveaways g ON g.id=p.giveaway_id
            WHERE p.user_id=?
@@ -153,8 +147,7 @@ async def web_profile(request):
         "ok": True,
         "stats": {
             "participated": int(summary["participated"] or 0),
-            "wins": int(summary["wins"] or 0),
-            "referrals": int(referrals or 0)
+            "wins": int(summary["wins"] or 0)
         },
         "recent": recent
     })
@@ -459,19 +452,13 @@ CREATE TABLE IF NOT EXISTS participants (
     is_winner   INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (giveaway_id, user_id)
 );
-CREATE TABLE IF NOT EXISTS giveaway_referrals (
-    giveaway_id INTEGER NOT NULL,
-    referred_user_id INTEGER NOT NULL,
-    referrer_user_id INTEGER NOT NULL,
-    created_at INTEGER NOT NULL,
-    PRIMARY KEY (giveaway_id, referred_user_id)
-);
 CREATE TABLE IF NOT EXISTS reroll_exclusions (
     giveaway_id INTEGER NOT NULL,
     user_id INTEGER NOT NULL,
     PRIMARY KEY (giveaway_id, user_id)
 );
 """)
+db.execute("DROP TABLE IF EXISTS giveaway_referrals")
 db.commit()
 
 # Безопасные миграции старых БД.
@@ -993,20 +980,9 @@ async def finish_timed(bot: Bot, gid: int):
     if not ga or ga["status"] != "active":
         return
     users = db.execute("SELECT user_id FROM participants WHERE giveaway_id=?", (gid,)).fetchall()
-    # Один базовый билет у каждого участника + один билет за каждого успешно приглашённого.
-    weights = {
-        row["referrer_user_id"]: int(row["c"])
-        for row in db.execute(
-            "SELECT referrer_user_id, COUNT(*) AS c FROM giveaway_referrals WHERE giveaway_id=? GROUP BY referrer_user_id",
-            (gid,)
-        ).fetchall()
-    }
+    # У всех участников одинаковый шанс на победу.
     pool = [row["user_id"] for row in users]
-    chosen = []
-    for _ in range(min(ga["winners_cnt"], len(pool))):
-        picked = random.choices(pool, weights=[1 + weights.get(uid, 0) for uid in pool], k=1)[0]
-        chosen.append(picked)
-        pool.remove(picked)
+    chosen = random.sample(pool, k=min(ga["winners_cnt"], len(pool)))
 
     claim_minutes = int(ga.get("claim_minutes") or 0)
     for uid in chosen:
@@ -1075,19 +1051,8 @@ async def reroll_winners(bot: Bot, gid: int) -> tuple[bool, str, list[int]]:
             db.rollback()
             return False, "Больше нет участников для выбора: остальные уже были победителями.", []
 
-        referral_weights = {
-            row["referrer_user_id"]: int(row["c"])
-            for row in db.execute(
-                "SELECT referrer_user_id, COUNT(*) AS c FROM giveaway_referrals WHERE giveaway_id=? GROUP BY referrer_user_id",
-                (gid,)
-            ).fetchall()
-        }
         pool = [row["user_id"] for row in candidates]
-        chosen = []
-        for _ in range(min(len(current), len(pool))):
-            picked = random.choices(pool, weights=[1 + referral_weights.get(uid, 0) for uid in pool], k=1)[0]
-            chosen.append(picked)
-            pool.remove(picked)
+        chosen = random.sample(pool, k=min(len(current), len(pool)))
         db.execute("UPDATE participants SET is_winner=0 WHERE giveaway_id=?", (gid,))
         db.executemany(
             "UPDATE participants SET is_winner=1 WHERE giveaway_id=? AND user_id=?",
@@ -1422,7 +1387,7 @@ async def is_subscribed(bot: Bot, channel_id: str, user_id: int) -> bool:
         return True
 
 
-async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address: str | None = None, device_id: str | None = None, referrer_id: int | None = None):
+async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address: str | None = None, device_id: str | None = None):
     """Регистрация участника с защитой от мультиаккаунтов (по IP и по Device UUID)"""
     async def send_func(msg, kb=None, extra_data=None):
         import inspect
@@ -1497,8 +1462,7 @@ async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address:
             for ch_data in unsub_channels_info:
                 sub_buttons.append([InlineKeyboardButton(text=f"📢 {ch_data['title']}", url=ch_data["url"])])
 
-            retry_payload = f"join_{gid}_ref_{referrer_id}" if referrer_id else f"join_{gid}"
-            sub_buttons.append([InlineKeyboardButton(text="🔄 Проверить подписку", url=f"https://t.me/{BOT_USERNAME}?start={retry_payload}")])
+            sub_buttons.append([InlineKeyboardButton(text="🔄 Проверить подписку", url=f"https://t.me/{BOT_USERNAME}?start=join_{gid}")])
             sub_kb = InlineKeyboardMarkup(inline_keyboard=sub_buttons)
 
             return await send_func(
@@ -1508,27 +1472,10 @@ async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address:
                 extra_data={"unsubscribed": unsub_channels_info}
             )
 
-    # Реферальный переход фиксируется только после успешной проверки подписок и анти-твинка.
-    if referrer_id == user.id:
-        referrer_id = None
-    if referrer_id:
-        referrer_exists = db.execute(
-            "SELECT 1 FROM participants WHERE giveaway_id=? AND user_id=?",
-            (gid, referrer_id)
-        ).fetchone()
-        if not referrer_exists:
-            referrer_id = None
-
     # Проверка, участвует ли уже сам пользователь
     existing_user = db.execute("SELECT user_id FROM participants WHERE giveaway_id=? AND user_id=?",
                                (gid, user.id)).fetchone()
     if existing_user:
-        if BOT_USERNAME and ga["kind"] == "normal":
-            invite_url = f"https://t.me/{BOT_USERNAME}?start=join_{gid}_ref_{user.id}"
-            share_url = f"https://t.me/share/url?url={urllib.parse.quote(invite_url, safe='')}&text={urllib.parse.quote('Присоединяйся к розыгрышу!', safe='')}"
-            invite_kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🎟 Пригласить друга и получить дополнительный шанс", url=share_url)]])
-            invited = db.execute("SELECT COUNT(*) AS c FROM giveaway_referrals WHERE giveaway_id=? AND referrer_user_id=?", (gid, user.id)).fetchone()["c"]
-            return await send_func(f"✅ <b>Вы уже участвуете в этом розыгрыше!</b>\n\n🎟 Приглашённые участники: <b>{invited}</b>. За каждого — дополнительный шанс.", invite_kb)
         return await send_func("✅ <b>Вы уже участвуете в этом розыгрыше!</b>\n\nЖелаем удачи!", back_kb)
 
     # Анти-мультиаккаунт: проверка по Device UUID (обходит VPN и смену сетей)
@@ -1570,11 +1517,6 @@ async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address:
     # обычный розыгрыш
     cur = db.execute("INSERT OR IGNORE INTO participants (giveaway_id, user_id, name, joined_at, is_winner, ip_address, device_id) VALUES (?,?,?,?,0,?,?)",
                      (gid, user.id, user.full_name, now_ts(), ip_address, device_id))
-    if cur.rowcount and referrer_id:
-        db.execute(
-            "INSERT OR IGNORE INTO giveaway_referrals(giveaway_id,referred_user_id,referrer_user_id,created_at) VALUES(?,?,?,?)",
-            (gid, user.id, referrer_id, now_ts())
-        )
     db.commit()
     if cur.rowcount == 0:
         return await send_func("✅ <b>Вы уже участвуете в этом розыгрыше!</b>\n\nЖелаем удачи!", back_kb)
@@ -1590,21 +1532,10 @@ async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address:
         targets = json.loads(ga.get("sub_targets_json") or "{}")
     except Exception:
         targets = {}
-    referral_kb = None
-    if BOT_USERNAME and ga["kind"] == "normal":
-        invite_url = f"https://t.me/{BOT_USERNAME}?start=join_{gid}_ref_{user.id}"
-        referral_kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🎟 Пригласить друга и получить дополнительный шанс", url=f"https://t.me/share/url?url={urllib.parse.quote(invite_url, safe='')}&text={urllib.parse.quote('Присоединяйся к розыгрышу!', safe='')}")],
-            *([[InlineKeyboardButton(text="📢 Вернуться в канал", url=channel_link)]] if channel_link else [])
-        ])
-        referral_count = db.execute("SELECT COUNT(*) AS c FROM giveaway_referrals WHERE giveaway_id=? AND referrer_user_id=?", (gid, user.id)).fetchone()["c"]
-        referral_note = f"\n\n🎟 За каждого приглашённого участника начисляется дополнительный шанс. Ваши приглашённые: <b>{referral_count}</b>."
-    else:
-        referral_note = ""
     if targets:
-        await send_func("✅ <b>Вы участвуете в розыгрыше!</b>\n\n🏁 Итоги будут подведены только после достижения заданного количества подписчиков." + referral_note, referral_kb or back_kb)
+        await send_func("✅ <b>Вы участвуете в розыгрыше!</b>\n\n🏁 Итоги будут подведены только после достижения заданного количества подписчиков.", back_kb)
     else:
-        await send_func(f"✅ <b>Вы участвуете в розыгрыше!</b>\n\n⏰ Итоги: <b>{fmt_ts(ga['end_at'])}</b>" + referral_note, referral_kb or back_kb)
+        await send_func(f"✅ <b>Вы участвуете в розыгрыше!</b>\n\n⏰ Итоги: <b>{fmt_ts(ga['end_at'])}</b>", back_kb)
 
 
 @router.callback_query(F.data.startswith("join:"))
@@ -1669,10 +1600,9 @@ async def start(m: Message, bot: Bot, state: FSMContext):
         try:
             payload = parts[1].split("_")
             gid = int(payload[1])
-            referrer_id = int(payload[3]) if len(payload) == 4 and payload[2] == "ref" else None
             async def reply(msg: str, kb_markup):
                 await m.answer(msg, reply_markup=kb_markup)
-            return await process_join_user(bot, gid, m.from_user, reply, referrer_id=referrer_id)
+            return await process_join_user(bot, gid, m.from_user, reply)
         except Exception as e:
             log.warning("Ошибка обработки участия по ссылке: %s", e)
     await state.clear()
