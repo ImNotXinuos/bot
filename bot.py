@@ -543,8 +543,21 @@ async def web_action(request):
         if ga["status"] != "active":
             raise web.HTTPConflict(text="Можно завершить только активный конкурс")
         # Ручное завершение доступно и для конкурсов с порогами подписчиков.
-        await finish_timed(bot, gid)
-        return web.json_response({"ok": True, "message": "Итоги подведены"})
+        published = await finish_timed(bot, gid)
+        if not published:
+            raise web.HTTPBadGateway(text="Победители выбраны, но Telegram не принял публикацию итогов. Конкурс сохранён со статусом «Ожидает публикации» — нажмите «Опубликовать итоги» после проверки прав бота.")
+        return web.json_response({"ok": True, "message": "Итоги опубликованы в канале"})
+    if action == "publish":
+        if ga["status"] != "results_pending":
+            raise web.HTTPConflict(text="Повторная публикация доступна только для итогов, которые не удалось отправить")
+        published = await publish_results_post(bot, gid)
+        if not published:
+            raise web.HTTPBadGateway(text="Не удалось опубликовать итоги. Проверьте, что бот — администратор канала и имеет право публиковать сообщения.")
+        pending = db.execute("SELECT COUNT(*) AS c FROM winner_claims WHERE giveaway_id=? AND status='pending'", (gid,)).fetchone()["c"]
+        db.execute("UPDATE giveaways SET status=? WHERE id=?", ("claim_pending" if pending else "finished", gid))
+        db.commit()
+        log_giveaway_event(gid, "results_published_retry", "manual retry from web dashboard")
+        return web.json_response({"ok": True, "message": "Итоги успешно опубликованы"})
     if action == "reroll":
         ok, message, chosen = await reroll_winners(bot, gid)
         if not ok:
@@ -1211,8 +1224,8 @@ async def publish_results_post(bot: Bot, gid: int):
         return
     main_channel = ga["channel_id"] or DEFAULT_CHANNEL_ID
     if not main_channel:
-        log.warning("Не указан канал для розыгрыша #%s", gid)
-        return
+        log.error("Не указан канал для публикации итогов розыгрыша #%s", gid)
+        return False
 
     # Каналы для подведения итогов: основной   каналы спонсоров/партнеров
     all_target_channels = [main_channel]
@@ -1377,7 +1390,7 @@ async def complete_claim_flow(bot: Bot, gid: int):
 async def finish_timed(bot: Bot, gid: int):
     ga = get_ga(gid)
     if not ga or ga["status"] != "active":
-        return
+        return False
     users = db.execute("SELECT user_id FROM participants WHERE giveaway_id=?", (gid,)).fetchall()
     # У всех участников одинаковый шанс на победу.
     pool = [row["user_id"] for row in users]
@@ -1400,20 +1413,25 @@ async def finish_timed(bot: Bot, gid: int):
 
     if claim_minutes > 0 and chosen:
         # Победитель подтверждает получение приза кнопкой в публичном посте итогов.
-        if not await publish_results_post(bot, gid):
+        published = await publish_results_post(bot, gid)
+        if not published:
             db.execute("UPDATE giveaways SET status='results_pending' WHERE id=?", (gid,))
             db.commit()
-        return
+            log.error("Итоги конкурса #%s не опубликованы; требуется повторная отправка", gid)
+        return bool(published)
 
     # Если подтверждение выключено или победителей нет — публикуем сразу.
-    if not await publish_results_post(bot, gid):
+    published = await publish_results_post(bot, gid)
+    if not published:
         db.execute("UPDATE giveaways SET status='results_pending' WHERE id=?", (gid,))
         db.commit()
+        log.error("Итоги конкурса #%s не опубликованы; требуется повторная отправка", gid)
     for uid in chosen:
         try:
             await bot.send_message(uid, "🎉 Поздравляем! Вы победили в розыгрыше. Нажмите кнопку ниже, чтобы связаться с организатором.", reply_markup=winner_contact_keyboard(get_ga(gid)))
         except Exception:
             log.exception("Не удалось уведомить победителя %s розыгрыша #%s", uid, gid)
+    return bool(published)
 
 
 async def reroll_winners(bot: Bot, gid: int) -> tuple[bool, str, list[int]]:
@@ -2111,8 +2129,11 @@ async def finish_cmd(m: Message, bot: Bot, state: FSMContext):
         return await m.answer(f"Розыгрыш #{gid} уже завершён.")
     if ga["status"] != "active":
         return await m.answer(f"Розыгрыш #{gid} не активен (статус: {ga['status']}).")
-    await finish_timed(bot, gid)
-    await m.answer(f"🏁 Итоги розыгрыша #{gid} подведены досрочно.")
+    published = await finish_timed(bot, gid)
+    if published:
+        await m.answer(f"🏁 Итоги розыгрыша #{gid} подведены и опубликованы.")
+    else:
+        await m.answer(f"⚠️ Победители конкурса #{gid} выбраны, но публикация итогов не удалась. Проверьте права бота в канале; в веб-панели появится кнопка повторной публикации.")
 
 
 @router.message(Command("reroll", "povtor", "повтор"))
