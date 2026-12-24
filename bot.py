@@ -132,15 +132,117 @@ async def web_giveaways(request):
     ).fetchall()
     return web.json_response({"ok": True, "items": rows})
 
+
+async def web_owned_giveaway(request, gid):
+    uid = int(request["tg_user"]["id"])
+    ga = get_ga(gid)
+    if not ga:
+        raise web.HTTPNotFound(text="Конкурс не найден")
+    if ga.get("created_by") != uid and uid != OWNER_ID:
+        raise web.HTTPForbidden(text="Нет доступа к этому конкурсу")
+    return ga
+
+async def web_preview(request):
+    gid = int(request.match_info["gid"])
+    ga = await web_owned_giveaway(request, gid)
+    return web.json_response({"ok": True, "preview": {
+        "id": ga["id"], "caption": post_caption(ga), "channel": ga["channel_id"],
+        "button": ga["button"], "photo": bool(ga.get("photo")), "status": ga["status"]
+    }})
+
+async def web_action(request):
+    gid = int(request.match_info["gid"])
+    ga = await web_owned_giveaway(request, gid)
+    action = request.match_info["action"]
+    bot = request.app["bot"]
+    if action == "finish":
+        if ga["status"] != "active":
+            raise web.HTTPConflict(text="Можно завершить только активный конкурс")
+        if ga.get("sub_targets_json"):
+            raise web.HTTPConflict(text="Этот конкурс завершается по порогам подписчиков")
+        await finish_timed(bot, gid)
+        return web.json_response({"ok": True, "message": "Итоги подведены"})
+    if action == "reroll":
+        ok, message, chosen = await reroll_winners(bot, gid)
+        if not ok:
+            raise web.HTTPConflict(text=message)
+        return web.json_response({"ok": True, "message": message, "winners": chosen})
+    if action == "cancel":
+        if ga["status"] not in ("scheduled", "active"):
+            raise web.HTTPConflict(text="Этот конкурс нельзя отменить")
+        db.execute("UPDATE giveaways SET status='cancelled' WHERE id=?", (gid,))
+        db.commit()
+        channel = ga["channel_id"] or DEFAULT_CHANNEL_ID
+        if ga.get("message_id"):
+            try:
+                await bot.delete_message(channel, ga["message_id"])
+            except Exception:
+                pass
+        log_giveaway_event(gid, "cancelled", "web dashboard")
+        return web.json_response({"ok": True, "message": "Конкурс отменён"})
+    raise web.HTTPNotFound(text="Неизвестное действие")
+
+async def web_blacklist(request):
+    uid = int(request["tg_user"]["id"])
+    rows = db.execute("SELECT user_id,name,created_at FROM blocked_participants WHERE owner_id=? ORDER BY created_at DESC LIMIT 300", (uid,)).fetchall()
+    return web.json_response({"ok": True, "items": rows})
+
+async def web_blacklist_add(request):
+    uid = int(request["tg_user"]["id"])
+    data = await request.json()
+    try:
+        target = int(data.get("user_id"))
+    except (TypeError, ValueError):
+        raise web.HTTPBadRequest(text="Укажите корректный Telegram ID")
+    if target <= 0 or target == uid:
+        raise web.HTTPBadRequest(text="Некорректный ID участника")
+    name = str(data.get("name") or "")[:120]
+    db.execute("INSERT INTO blocked_participants(owner_id,user_id,name,created_at) VALUES(?,?,?,?) ON CONFLICT(owner_id,user_id) DO UPDATE SET name=excluded.name", (uid,target,name,now_ts()))
+    db.commit()
+    return web.json_response({"ok": True})
+
+async def web_blacklist_delete(request):
+    uid = int(request["tg_user"]["id"])
+    target = int(request.match_info["user_id"])
+    db.execute("DELETE FROM blocked_participants WHERE owner_id=? AND user_id=?", (uid,target))
+    db.commit()
+    return web.json_response({"ok": True})
+
+async def web_export(request):
+    gid = int(request.match_info["gid"])
+    await web_owned_giveaway(request, gid)
+    rows = db.execute("SELECT user_id,name,joined_at,is_winner FROM participants WHERE giveaway_id=? ORDER BY joined_at", (gid,)).fetchall()
+    import csv, io
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(["telegram_id","name","joined_at","winner"])
+    for row in rows:
+        writer.writerow([row["user_id"],row["name"] or "",fmt_ts(row["joined_at"]) if row["joined_at"] else "","yes" if row["is_winner"] else "no"])
+    return web.Response(body=("\ufeff"+output.getvalue()).encode("utf-8"), content_type="text/csv", headers={"Content-Disposition": 'attachment; filename="giveaway-'+str(gid)+'-participants.csv"'})
+
+async def web_events(request):
+    gid = int(request.match_info["gid"])
+    await web_owned_giveaway(request, gid)
+    rows = db.execute("SELECT event_type,details,created_at FROM giveaway_events WHERE giveaway_id=? ORDER BY id DESC LIMIT 100", (gid,)).fetchall()
+    return web.json_response({"ok": True, "items": rows})
+
 async def web_dashboard(request):
     return web.FileResponse(Path(__file__).parent / "web" / "index.html")
 
-async def start_webapp():
+async def start_webapp(bot):
     app = web.Application(middlewares=[miniapp_auth])
+    app['bot'] = bot
     app.router.add_get("/", web_dashboard)
     app.router.add_get("/health", web_health)
     app.router.add_get("/api/me", web_me)
     app.router.add_get("/api/giveaways", web_giveaways)
+    app.router.add_get("/api/giveaways/{gid}/preview", web_preview)
+    app.router.add_get("/api/giveaways/{gid}/export", web_export)
+    app.router.add_get("/api/giveaways/{gid}/events", web_events)
+    app.router.add_post("/api/giveaways/{gid}/{action}", web_action)
+    app.router.add_get("/api/blacklist", web_blacklist)
+    app.router.add_post("/api/blacklist", web_blacklist_add)
+    app.router.add_delete("/api/blacklist/{user_id}", web_blacklist_delete)
     app.router.add_static("/assets/", str(Path(__file__).parent / "web" / "assets"), show_index=False)
     runner = web.AppRunner(app)
     await runner.setup()
@@ -222,7 +324,25 @@ ensure_column("giveaways", "extra_channels", "TEXT DEFAULT ''")
 ensure_column("giveaways", "sub_targets_json", "TEXT DEFAULT ''")
 ensure_column("giveaways", "post_messages", "TEXT DEFAULT ''")
 ensure_column("participants", "ip_address", "TEXT")
+
 ensure_column("participants", "device_id", "TEXT")
+
+db.executescript("""
+CREATE TABLE IF NOT EXISTS blocked_participants (
+ owner_id INTEGER NOT NULL, user_id INTEGER NOT NULL, name TEXT DEFAULT '',
+ created_at INTEGER NOT NULL, PRIMARY KEY(owner_id,user_id)
+);
+CREATE TABLE IF NOT EXISTS giveaway_events (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, giveaway_id INTEGER NOT NULL,
+ event_type TEXT NOT NULL, details TEXT DEFAULT '', created_at INTEGER NOT NULL
+);
+""")
+db.commit()
+
+def log_giveaway_event(gid: int, event_type: str, details: str = ""):
+    db.execute("INSERT INTO giveaway_events(giveaway_id,event_type,details,created_at) VALUES(?,?,?,?)", (gid,event_type,details[:1000],now_ts()))
+    db.commit()
+
 
 
 def now_ts() -> int:
@@ -923,6 +1043,10 @@ async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address:
             return await send_func(f"⛔ <b>Розыгрыш #{gid} уже завершён.</b>", back_kb)
         return await send_func("⛔ Розыгрыш уже завершён — участвовать нельзя.", back_kb)
 
+    blocked = db.execute("SELECT 1 FROM blocked_participants WHERE owner_id=? AND user_id=?", (ga.get("created_by") or OWNER_ID, user.id)).fetchone()
+    if blocked:
+        return await send_func("⛔ Организатор запретил вам участвовать в своих конкурсах.", back_kb)
+
     target_channel = ga["channel_id"] or DEFAULT_CHANNEL_ID
     
     # Сбор всех каналов для проверки (основной   каналы партнёров)
@@ -990,13 +1114,11 @@ async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address:
                         user.id, device_id, dup_dev["user_id"], gid)
             return await send_func("❌ <b>Использование других аккаунтов для увеличения шансов победы запрещено.</b>", back_kb)
 
-    # Анти-мультиаккаунт: дополнительная проверка по IP адресу
-    if ip_address:
-        dup_ip = db.execute("SELECT user_id FROM participants WHERE giveaway_id=? AND ip_address=? AND user_id!=?",
-                            (gid, ip_address, user.id)).fetchone()
+    # UUID — основной идентификатор. IP применяется только как резерв, если UUID отсутствует.
+    if not device_id and ip_address:
+        dup_ip = db.execute("SELECT user_id FROM participants WHERE giveaway_id=? AND ip_address=? AND user_id!=?", (gid, ip_address, user.id)).fetchone()
         if dup_ip:
-            log.warning("Блокировка мультиаккаунта по IP: user %s с IP %s уже участвовал как user %s в розыгрыше #%s",
-                        user.id, ip_address, dup_ip["user_id"], gid)
+            log.warning("Резервная блокировка мультиаккаунта по IP: user %s уже участвовал как user %s в розыгрыше #%s", user.id, dup_ip["user_id"], gid)
             return await send_func("❌ <b>Использование других аккаунтов для увеличения шансов победы запрещено.</b>", back_kb)
 
     if ga["kind"] == "quick":
@@ -1026,6 +1148,7 @@ async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address:
     if cur.rowcount == 0:
         return await send_func("✅ <b>Вы уже участвуете в этом розыгрыше!</b>\n\nЖелаем удачи!", back_kb)
 
+    log_giveaway_event(gid, "participant_joined", "user_id=" + str(user.id))
     current_cnt = count_participants(gid)
     if ga["max_participants"] and current_cnt >= ga["max_participants"]:
         await send_func("✅ <b>Вы успешно зарегистрировались!</b>\n\nЛимит участников набран, подводим итоги!", back_kb)
@@ -1724,7 +1847,7 @@ async def main():
     dp = Dispatcher()
     dp.include_router(router)
     scheduler_task = asyncio.create_task(scheduler(bot))
-    web_runner = await start_webapp()
+    web_runner = await start_webapp(bot)
     try:
         await dp.start_polling(bot)
     finally:
