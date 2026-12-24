@@ -1355,7 +1355,7 @@ async def start(m: Message, bot: Bot, state: FSMContext):
 @router.message(Command("myid", "moiid", "мойid", "мой_ид"))
 async def cmd_myid(m: Message):
     uid = m.from_user.id
-    await m.answer(f"🆔 Ваш Telegram ID: <code>{uid}</code>\n\nСкопируйте его и укажите в Render в переменной <code>OWNER_ID</code>, чтобы картинка в итогах была только в ваших розыгрышах.")
+    await m.answer(f"🆔 Ваш Telegram ID: <code>{uid}</code>\n\nСкопируйте его и укажите в настройках переменных окружения BotHost <code>OWNER_ID</code>, чтобы картинка в итогах была только в ваших розыгрышах.")
 
 
 @router.message(Command("stop", "стоп", "остановить"))
