@@ -1170,9 +1170,11 @@ async def expire_winner_claims(bot: Bot):
             if not current or current["status"] != "pending":
                 db.rollback()
                 continue
+            current_winners = db.execute("SELECT user_id FROM participants WHERE giveaway_id=? AND is_winner=1", (gid,)).fetchall()
+            db.executemany("INSERT OR IGNORE INTO reroll_exclusions(giveaway_id,user_id) VALUES(?,?)",
+                           [(gid, row["user_id"]) for row in current_winners])
             db.execute("UPDATE winner_claims SET status='expired' WHERE giveaway_id=? AND user_id=?", (gid, old_uid))
             db.execute("UPDATE participants SET is_winner=0 WHERE giveaway_id=? AND user_id=?", (gid, old_uid))
-            db.execute("INSERT OR IGNORE INTO reroll_exclusions(giveaway_id,user_id) VALUES(?,?)", (gid, old_uid))
             candidate = db.execute("SELECT user_id FROM participants WHERE giveaway_id=? AND user_id NOT IN (SELECT user_id FROM reroll_exclusions WHERE giveaway_id=?) ORDER BY RANDOM() LIMIT 1", (gid, gid)).fetchone()
             if candidate:
                 new_uid = candidate["user_id"]
