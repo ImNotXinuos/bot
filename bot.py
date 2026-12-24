@@ -1632,7 +1632,16 @@ async def start(m: Message, bot: Bot, state: FSMContext):
         except Exception as e:
             log.warning("Ошибка обработки участия по ссылке: %s", e)
     await state.clear()
-    await m.answer(HELP)
+    start_kb = None
+    if WEBAPP_URL:
+        from aiogram.types import WebAppInfo
+        start_kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(
+                text="📱 Перейти в приложение",
+                web_app=WebAppInfo(url=WEBAPP_URL)
+            )
+        ]])
+    await m.answer(HELP, reply_markup=start_kb)
 
 
 @router.message(Command("myid", "moiid", "мойid", "мой_ид"))
