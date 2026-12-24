@@ -696,6 +696,7 @@ def audited_draw(gid: int, pool: list[int], count: int, draw_type: str):
     details = json.dumps({
         "method": "python_random_seeded_sha256",
         "pool_count": len(ordered_pool),
+        "pool": ordered_pool,
         "pool_sha256": pool_hash,
         "seed": seed,
         "winners": chosen
