@@ -602,7 +602,7 @@ async def web_create_giveaway(request):
     try:
         winners = max(1, min(100, int(data.get("winners_cnt", 1))))
         max_participants = int(data.get("max_participants") or 0) or None
-        if max_participants is not None and max_participants < 1:
+        if max_participants is not None and (max_participants < 1 or max_participants < winners):
             raise ValueError()
     except (TypeError, ValueError):
         raise web.HTTPBadRequest(text="Проверьте количество победителей и лимит")
