@@ -169,14 +169,14 @@ async def web_giveaway_claims(request):
     gid = int(request.match_info["gid"])
     await web_owned_giveaway(request, gid)
     rows = db.execute(
-        """SELECT wc.user_id,wc.status,wc.due_at,wc.created_at,
-                  COALESCE(p.name,'Участник') AS name,
-                  COALESCE(p.is_winner,0) AS is_current_winner
-           FROM winner_claims wc
-           LEFT JOIN participants p
-             ON p.giveaway_id=wc.giveaway_id AND p.user_id=wc.user_id
-           WHERE wc.giveaway_id=?
-           ORDER BY wc.created_at DESC,wc.user_id""",
+        """SELECT p.user_id,p.name,COALESCE(wc.status,'not_required') AS status,
+                  wc.due_at,COALESCE(wc.created_at,0) AS created_at,
+                  1 AS is_current_winner
+           FROM participants p
+           LEFT JOIN winner_claims wc
+             ON wc.giveaway_id=p.giveaway_id AND wc.user_id=p.user_id
+           WHERE p.giveaway_id=? AND p.is_winner=1
+           ORDER BY p.joined_at,p.user_id""",
         (gid,)
     ).fetchall()
     now = now_ts()
@@ -186,6 +186,66 @@ async def web_giveaway_claims(request):
         item["remaining_seconds"] = max(0, int(item["due_at"] or 0) - now) if item["status"] == "pending" else 0
         items.append(item)
     return web.json_response({"ok": True, "items": items})
+
+
+async def web_claim_issue(request):
+    gid = int(request.match_info["gid"])
+    await web_owned_giveaway(request, gid)
+    try:
+        user_id = int(request.match_info["user_id"])
+    except (TypeError, ValueError):
+        raise web.HTTPBadRequest(text="Некорректный ID победителя")
+    winner = db.execute(
+        "SELECT 1 FROM participants WHERE giveaway_id=? AND user_id=? AND is_winner=1",
+        (gid, user_id)
+    ).fetchone()
+    if not winner:
+        raise web.HTTPNotFound(text="Этот пользователь не является текущим победителем")
+    current = db.execute(
+        "SELECT status FROM winner_claims WHERE giveaway_id=? AND user_id=?",
+        (gid, user_id)
+    ).fetchone()
+    if current and current["status"] == "issued":
+        raise web.HTTPConflict(text="Выдача этого приза уже отмечена")
+    stamp = now_ts()
+    db.execute(
+        """INSERT INTO winner_claims(giveaway_id,user_id,due_at,status,created_at)
+           VALUES(?,?,?,'issued',?)
+           ON CONFLICT(giveaway_id,user_id) DO UPDATE SET status='issued'""",
+        (gid, user_id, stamp, stamp)
+    )
+    db.commit()
+    log_giveaway_event(gid, "prize_issued", "user_id=" + str(user_id))
+    return web.json_response({"ok": True, "message": "Выдача приза отмечена"})
+
+
+async def web_upload_photo(request):
+    uid = int(request["tg_user"]["id"])
+    reader = await request.multipart()
+    field = await reader.next()
+    if field is None or field.name != "photo":
+        raise web.HTTPBadRequest(text="Выберите изображение")
+    content_type = (field.headers.get("Content-Type") or "").lower()
+    if content_type not in ("image/jpeg", "image/png", "image/webp"):
+        raise web.HTTPBadRequest(text="Поддерживаются JPG, PNG и WEBP")
+    data = await field.read(decode=False)
+    if not data or len(data) > 8 * 1024 * 1024:
+        raise web.HTTPBadRequest(text="Изображение пустое или превышает 8 МБ")
+    bot = request.app["bot"]
+    try:
+        uploaded = await bot.send_photo(
+            uid,
+            BufferedInputFile(data, filename=field.filename or "contest-image.jpg")
+        )
+        file_id = uploaded.photo[-1].file_id
+        try:
+            await bot.delete_message(uid, uploaded.message_id)
+        except Exception:
+            log.warning("Не удалось удалить временное сообщение с загруженной картинкой для %s", uid)
+        return web.json_response({"ok": True, "file_id": file_id})
+    except Exception as exc:
+        log.exception("Mini App photo upload failed for user %s", uid)
+        raise web.HTTPBadRequest(text="Не удалось загрузить изображение через Telegram: " + str(exc)[:180])
 
 
 async def web_owned_giveaway(request, gid):
@@ -392,7 +452,7 @@ async def web_dashboard(request):
     return web.FileResponse(Path(__file__).parent / "web" / "index.html")
 
 async def start_webapp(bot):
-    app = web.Application(middlewares=[miniapp_auth])
+    app = web.Application(client_max_size=8 * 1024 * 1024, middlewares=[miniapp_auth])
     app['bot'] = bot
     app.router.add_get("/", web_dashboard)
     app.router.add_get("/health", web_health)
@@ -400,6 +460,8 @@ async def start_webapp(bot):
     app.router.add_get("/api/profile", web_profile)
     app.router.add_get("/api/giveaways", web_giveaways)
     app.router.add_get("/api/giveaways/{gid}/claims", web_giveaway_claims)
+    app.router.add_post("/api/giveaways/{gid}/claims/{user_id}/issue", web_claim_issue)
+    app.router.add_post("/api/upload-photo", web_upload_photo)
     app.router.add_get("/api/giveaways/{gid}/preview", web_preview)
     app.router.add_get("/api/giveaways/{gid}/export", web_export)
     app.router.add_get("/api/giveaways/{gid}/events", web_events)
