@@ -272,7 +272,8 @@ async def web_template_save(request):
         "winners_cnt": int(ga.get("winners_cnt") or 1),
         "max_participants": ga.get("max_participants"),
         "extra_channels": ga.get("extra_channels") or "",
-        "sub_targets_json": ga.get("sub_targets_json") or ""
+        "sub_targets_json": ga.get("sub_targets_json") or "",
+        "claim_minutes": int(ga.get("claim_minutes") or 0)
     }
     db.execute("INSERT INTO giveaway_templates(owner_id,name,settings_json,created_at) VALUES(?,?,?,?)",
                (uid, name, json.dumps(settings, ensure_ascii=False), now_ts()))
