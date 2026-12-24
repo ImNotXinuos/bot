@@ -130,12 +130,6 @@ async def web_me(request):
 
 async def web_profile(request):
     uid = int(request["tg_user"]["id"])
-    summary = db.execute(
-        """SELECT COUNT(*) AS participated,
-                  COALESCE(SUM(is_winner), 0) AS wins
-           FROM participants WHERE user_id=?""",
-        (uid,)
-    ).fetchone()
     recent = db.execute(
         """SELECT p.giveaway_id, p.is_winner, p.joined_at,
                   g.text, g.status, g.created_by
@@ -145,15 +139,7 @@ async def web_profile(request):
            ORDER BY p.joined_at DESC LIMIT 10""",
         (uid,)
     ).fetchall()
-    return web.json_response({
-        "ok": True,
-        "stats": {
-            "participated": int(summary["participated"] or 0),
-            "wins": int(summary["wins"] or 0)
-        },
-        "recent": recent
-    })
-
+    return web.json_response({"ok": True, "recent": recent})
 
 async def web_withdraw_participation(request):
     gid = int(request.match_info["gid"])
@@ -618,79 +604,6 @@ async def web_create_giveaway(request):
     return web.json_response({"ok": True, "id": gid, "message": "Конкурс опубликован"})
 
 
-async def web_templates(request):
-    uid = int(request["tg_user"]["id"])
-    rows = db.execute("SELECT id,name,settings_json,created_at FROM giveaway_templates WHERE owner_id=? ORDER BY id DESC LIMIT 100", (uid,)).fetchall()
-    items = []
-    for row in rows:
-        try:
-            settings = json.loads(row["settings_json"] or "{}")
-        except Exception:
-            settings = {}
-        items.append({"id": row["id"], "name": row["name"], "settings": settings, "created_at": row["created_at"]})
-    return web.json_response({"ok": True, "items": items})
-
-
-async def web_template_save(request):
-    uid = int(request["tg_user"]["id"])
-    gid = int(request.match_info["gid"])
-    ga = await web_owned_giveaway(request, gid)
-    data = await request.json()
-    name = str(data.get("name") or "").strip()[:60]
-    if not name:
-        raise web.HTTPBadRequest(text="Укажите название шаблона")
-    settings = {
-        "channel_id": ga.get("channel_id") or "",
-        "kind": ga.get("kind") or "normal",
-        "text": ga.get("text") or "",
-        "photo": ga.get("photo") or "",
-        "button": ga.get("button") or "Участвовать",
-        "winners_cnt": int(ga.get("winners_cnt") or 1),
-        "max_participants": ga.get("max_participants"),
-        "extra_channels": ga.get("extra_channels") or "",
-        "sub_targets_json": ga.get("sub_targets_json") or "",
-        "claim_minutes": int(ga.get("claim_minutes") or 0)
-    }
-    db.execute("INSERT INTO giveaway_templates(owner_id,name,settings_json,created_at) VALUES(?,?,?,?)",
-               (uid, name, json.dumps(settings, ensure_ascii=False), now_ts()))
-    db.commit()
-    return web.json_response({"ok": True})
-
-
-async def web_template_delete(request):
-    uid = int(request["tg_user"]["id"])
-    template_id = int(request.match_info["template_id"])
-    db.execute("DELETE FROM giveaway_templates WHERE id=? AND owner_id=?", (template_id, uid))
-    db.commit()
-    return web.json_response({"ok": True})
-
-
-async def web_blacklist(request):
-    uid = int(request["tg_user"]["id"])
-    rows = db.execute("SELECT user_id,name,created_at FROM blocked_participants WHERE owner_id=? ORDER BY created_at DESC LIMIT 300", (uid,)).fetchall()
-    return web.json_response({"ok": True, "items": rows})
-
-async def web_blacklist_add(request):
-    uid = int(request["tg_user"]["id"])
-    data = await request.json()
-    try:
-        target = int(data.get("user_id"))
-    except (TypeError, ValueError):
-        raise web.HTTPBadRequest(text="Укажите корректный Telegram ID")
-    if target <= 0 or target == uid:
-        raise web.HTTPBadRequest(text="Некорректный ID участника")
-    name = str(data.get("name") or "")[:120]
-    db.execute("INSERT INTO blocked_participants(owner_id,user_id,name,created_at) VALUES(?,?,?,?) ON CONFLICT(owner_id,user_id) DO UPDATE SET name=excluded.name", (uid,target,name,now_ts()))
-    db.commit()
-    return web.json_response({"ok": True})
-
-async def web_blacklist_delete(request):
-    uid = int(request["tg_user"]["id"])
-    target = int(request.match_info["user_id"])
-    db.execute("DELETE FROM blocked_participants WHERE owner_id=? AND user_id=?", (uid,target))
-    db.commit()
-    return web.json_response({"ok": True})
-
 async def web_export(request):
     gid = int(request.match_info["gid"])
     await web_owned_giveaway(request, gid)
@@ -735,12 +648,6 @@ async def start_webapp(bot):
     app.router.add_post("/api/giveaways/{gid}/{action}", web_action)
     app.router.add_post("/api/check-channel", web_check_channel)
     app.router.add_post("/api/giveaways", web_create_giveaway)
-    app.router.add_get("/api/templates", web_templates)
-    app.router.add_post("/api/giveaways/{gid}/template", web_template_save)
-    app.router.add_delete("/api/templates/{template_id}", web_template_delete)
-    app.router.add_get("/api/blacklist", web_blacklist)
-    app.router.add_post("/api/blacklist", web_blacklist_add)
-    app.router.add_delete("/api/blacklist/{user_id}", web_blacklist_delete)
     app.router.add_static("/assets/", str(Path(__file__).parent / "web" / "assets"), show_index=False)
     runner = web.AppRunner(app)
     await runner.setup()
@@ -828,10 +735,6 @@ ensure_column("participants", "ip_address", "TEXT")
 ensure_column("participants", "device_id", "TEXT")
 
 db.executescript("""
-CREATE TABLE IF NOT EXISTS blocked_participants (
- owner_id INTEGER NOT NULL, user_id INTEGER NOT NULL, name TEXT DEFAULT '',
- created_at INTEGER NOT NULL, PRIMARY KEY(owner_id,user_id)
-);
 CREATE TABLE IF NOT EXISTS giveaway_events (
  id INTEGER PRIMARY KEY AUTOINCREMENT, giveaway_id INTEGER NOT NULL,
  event_type TEXT NOT NULL, details TEXT DEFAULT '', created_at INTEGER NOT NULL
@@ -845,10 +748,6 @@ CREATE TABLE IF NOT EXISTS participant_withdrawals (
  giveaway_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
  device_id TEXT DEFAULT '', ip_address TEXT DEFAULT '', withdrawn_at INTEGER NOT NULL,
  PRIMARY KEY(giveaway_id,user_id)
-);
-CREATE TABLE IF NOT EXISTS giveaway_templates (
- id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL, name TEXT NOT NULL,
- settings_json TEXT NOT NULL, created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS giveaway_uploads (
  id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL,
@@ -1823,10 +1722,6 @@ async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address:
                 return await send_func(f"⛔ <b>Розыгрыш #{gid} уже завершён!</b>\n\n{title}: {winners_list}", back_kb)
             return await send_func(f"⛔ <b>Розыгрыш #{gid} уже завершён.</b>", back_kb)
         return await send_func("⛔ Розыгрыш уже завершён — участвовать нельзя.", back_kb)
-
-    blocked = db.execute("SELECT 1 FROM blocked_participants WHERE owner_id=? AND user_id=?", (ga.get("created_by") or OWNER_ID, user.id)).fetchone()
-    if blocked:
-        return await send_func("⛔ Организатор запретил вам участвовать в своих конкурсах.", back_kb)
 
     target_channel = ga["channel_id"] or DEFAULT_CHANNEL_ID
     
