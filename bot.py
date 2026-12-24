@@ -1002,19 +1002,19 @@ HELP = """
 3. Бот попросит ссылку или @username вашего канала и опубликует пост туда.
 
 <b>Команды:</b>
-/pomosh — показать эту справку
-/sozdat — создать розыгрыш
-/spisok — ваши активные розыгрыши
-/itogi 3 — досрочно подвести итоги розыгрыша №3
-/povtor 3 — заново выбрать победителей розыгрыша №3
-/otmena 3 — отменить розыгрыш №3
-/stop — остановить создание розыгрыша
-/moiid — показать ваш Telegram ID
+/помощь — показать эту справку
+/создать — создать розыгрыш
+/список — ваши активные розыгрыши
+/итоги 3 — досрочно подвести итоги розыгрыша №3
+/повтор 3 — заново выбрать победителей розыгрыша №3
+/отмена 3 — отменить розыгрыш №3
+/стоп — остановить создание розыгрыша
+/мойid — показать ваш Telegram ID
 
-<b>Старые названия тоже работают:</b> /help, /new, /list, /finish, /reroll, /cancel, /myid"""
+<b>Также работают старые английские названия:</b> /help, /new, /list, /finish, /reroll, /cancel, /myid"""
 
 
-@router.message(Command("help", "pomosh"))
+@router.message(Command("help", "pomosh", "помощь"))
 async def help_cmd(m: Message, state: FSMContext):
     await state.clear()
     await m.answer(HELP)
@@ -1036,19 +1036,19 @@ async def start(m: Message, bot: Bot, state: FSMContext):
     await m.answer(HELP)
 
 
-@router.message(Command("myid", "moiid"))
+@router.message(Command("myid", "moiid", "мойid", "мой_ид"))
 async def cmd_myid(m: Message):
     uid = m.from_user.id
     await m.answer(f"🆔 Ваш Telegram ID: <code>{uid}</code>\n\nСкопируйте его и укажите в Render в переменной <code>OWNER_ID</code>, чтобы картинка в итогах была только в ваших розыгрышах.")
 
 
-@router.message(Command("stop"))
+@router.message(Command("stop", "стоп", "остановить"))
 async def stop(m: Message, state: FSMContext):
     await state.clear()
     await m.answer("Создание розыгрыша отменено.")
 
 
-@router.message(Command("new", "sozdat"))
+@router.message(Command("new", "sozdat", "создать"))
 async def new(m: Message, state: FSMContext):
     await state.clear()
     await state.set_state(New.channel)
@@ -1058,7 +1058,7 @@ async def new(m: Message, state: FSMContext):
                    "<i>⚠️ Бот должен быть предварительно добавлен в этот канал администратором с правом публикации!</i>")
 
 
-@router.message(Command("list", "spisok"))
+@router.message(Command("list", "spisok", "список"))
 async def list_ga(m: Message, state: FSMContext):
     await state.clear()
     uid = m.from_user.id
@@ -1080,7 +1080,7 @@ async def list_ga(m: Message, state: FSMContext):
     await m.answer("\n".join(lines))
 
 
-@router.message(Command("finish", "itogi"))
+@router.message(Command("finish", "itogi", "итоги"))
 async def finish_cmd(m: Message, bot: Bot, state: FSMContext):
     await state.clear()
     uid = m.from_user.id
@@ -1105,7 +1105,7 @@ async def finish_cmd(m: Message, bot: Bot, state: FSMContext):
     await m.answer(f"🏁 Итоги розыгрыша #{gid} подведены досрочно.")
 
 
-@router.message(Command("reroll", "povtor"))
+@router.message(Command("reroll", "povtor", "повтор"))
 async def reroll_cmd(m: Message, bot: Bot, state: FSMContext):
     await state.clear()
     uid = m.from_user.id
@@ -1126,7 +1126,7 @@ async def reroll_cmd(m: Message, bot: Bot, state: FSMContext):
     await m.answer(("✅ " if ok else "⚠️ ") + html.escape(message))
 
 
-@router.message(Command("cancel", "otmena"))
+@router.message(Command("cancel", "otmena", "отмена"))
 async def cancel_cmd(m: Message, bot: Bot, state: FSMContext):
     await state.clear()
     uid = m.from_user.id
