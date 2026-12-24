@@ -2457,7 +2457,7 @@ async def show_preview(m: Message, state: FSMContext):
     if d.get("max_participants"):
         cap += f"\n— лимит участников: {d['max_participants']}"
     if st_map:
-        cap += "\n— завершение: <b>только после достижения всех заданных порогов подписчиков</b>"
+        cap += "\n— завершение: <b>при первом выполненном условии</b> (подписчики, лимит участников или время)"
         cap += "\n— необходимое количество подписчиков для итогов:"
         labels = d.get("sub_targets_labels", {})
         for ch, target_count in st_map.items():
