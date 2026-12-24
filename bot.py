@@ -583,6 +583,7 @@ async def publish(bot: Bot, gid: int):
         db.execute("UPDATE giveaways SET status='active', message_id=?, post_messages=?, sub_targets_json=? WHERE id=?",
                    (primary_msg_id, json.dumps(published_msgs), sub_targets_val, gid))
         db.commit()
+        log_giveaway_event(gid, "published", "message_id=" + str(primary_msg_id))
     except Exception as e:
         db.execute("UPDATE giveaways SET status='scheduled' WHERE id=? AND status='publishing'", (gid,))
         db.commit()
@@ -780,6 +781,7 @@ async def finish_timed(bot: Bot, gid: int):
         db.execute("UPDATE participants SET is_winner=1 WHERE giveaway_id=? AND user_id=?", (gid, uid))
     db.execute("UPDATE giveaways SET status='finished' WHERE id=?", (gid,))
     db.commit()
+    log_giveaway_event(gid, "finished", "winner_count=" + str(len(chosen)))
     # Если Telegram недоступен, повторим отправку позже, не теряя выбранных победителей.
     if not await publish_results_post(bot, gid):
         db.execute("UPDATE giveaways SET status='results_pending' WHERE id=?", (gid,))
@@ -839,6 +841,7 @@ async def reroll_winners(bot: Bot, gid: int) -> tuple[bool, str, list[int]]:
             [(gid, uid) for uid in chosen]
         )
         db.commit()
+        log_giveaway_event(gid, "reroll", "new_winners=" + str(len(chosen)))
     except Exception:
         db.rollback()
         raise
