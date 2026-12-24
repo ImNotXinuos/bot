@@ -361,27 +361,6 @@ async def web_edit_giveaway(request):
             raise web.HTTPBadRequest(text="Некорректная дата публикации")
         if post_at <= now_ts():
             raise web.HTTPBadRequest(text="Дата публикации должна быть в будущем")
-    targets = {}
-    raw_targets = str(data.get("sub_targets") or "").strip()
-    if raw_targets:
-        for entry in re.split(r"[,;\\n]+", raw_targets):
-            entry = entry.strip()
-            if not entry:
-                continue
-            match = re.fullmatch(r"([^=\\s]+)\\s*=\\s*(\\d+)", entry)
-            if not match or int(match.group(2)) < 1:
-                raise web.HTTPBadRequest(text="Пороги укажите в формате @channel=1000")
-            target_channel, target_count = match.group(1), int(match.group(2))
-            if target_channel not in [str(ga["channel_id"])] + new_channels:
-                raise web.HTTPBadRequest(text=f"Канал {target_channel} должен быть основным или дополнительным")
-            try:
-                chat = await bot.get_chat(target_channel)
-            except Exception:
-                raise web.HTTPBadRequest(text=f"Не удалось получить канал порога {target_channel}")
-            targets[str(chat.id)] = {"target_count": target_count, "reached": False,
-                                     "display": ("@" + chat.username) if chat.username else (chat.title or target_channel)}
-    elif ga.get("sub_targets_json") and not raw_targets:
-        targets = {}
     if photo and photo.startswith("upload:"):
         try:
             upload_id = int(photo.split(":", 1)[1])
@@ -417,6 +396,28 @@ async def web_edit_giveaway(request):
             raise
         except Exception:
             raise web.HTTPBadRequest(text=f"Не удалось проверить канал {channel}. Проверьте username и права бота")
+
+    targets = {}
+    raw_targets = str(data.get("sub_targets") or "").strip()
+    if raw_targets:
+        for entry in re.split(r"[,;\\n]+", raw_targets):
+            entry = entry.strip()
+            if not entry:
+                continue
+            match = re.fullmatch(r"([^=\\s]+)\\s*=\\s*(\\d+)", entry)
+            if not match or int(match.group(2)) < 1:
+                raise web.HTTPBadRequest(text="Пороги укажите в формате @channel=1000")
+            target_channel, target_count = match.group(1), int(match.group(2))
+            if target_channel not in [str(ga["channel_id"])] + new_channels:
+                raise web.HTTPBadRequest(text=f"Канал {target_channel} должен быть основным или дополнительным")
+            try:
+                chat = await bot.get_chat(target_channel)
+            except Exception:
+                raise web.HTTPBadRequest(text=f"Не удалось получить канал порога {target_channel}")
+            targets[str(chat.id)] = {"target_count": target_count, "reached": False,
+                                     "display": ("@" + chat.username) if chat.username else (chat.title or target_channel)}
+    elif ga.get("sub_targets_json") and not raw_targets:
+        targets = {}
     if not body or not button:
         raise web.HTTPBadRequest(text="Текст конкурса и название кнопки обязательны")
     current_count = count_participants(gid)
