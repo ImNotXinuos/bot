@@ -975,15 +975,26 @@ async def reroll_winners(bot: Bot, gid: int) -> tuple[bool, str, list[int]]:
                WHERE giveaway_id=?
                  AND user_id NOT IN (
                      SELECT user_id FROM reroll_exclusions WHERE giveaway_id=?
-                 )
-               ORDER BY RANDOM() LIMIT ?""",
-            (gid, gid, len(current))
+                 )""",
+            (gid, gid)
         ).fetchall()
         if not candidates:
             db.rollback()
             return False, "Больше нет участников для выбора: остальные уже были победителями.", []
 
-        chosen = [row["user_id"] for row in candidates]
+        referral_weights = {
+            row["referrer_user_id"]: int(row["c"])
+            for row in db.execute(
+                "SELECT referrer_user_id, COUNT(*) AS c FROM giveaway_referrals WHERE giveaway_id=? GROUP BY referrer_user_id",
+                (gid,)
+            ).fetchall()
+        }
+        pool = [row["user_id"] for row in candidates]
+        chosen = []
+        for _ in range(min(len(current), len(pool))):
+            picked = random.choices(pool, weights=[1 + referral_weights.get(uid, 0) for uid in pool], k=1)[0]
+            chosen.append(picked)
+            pool.remove(picked)
         db.execute("UPDATE participants SET is_winner=0 WHERE giveaway_id=?", (gid,))
         db.executemany(
             "UPDATE participants SET is_winner=1 WHERE giveaway_id=? AND user_id=?",
@@ -1408,7 +1419,7 @@ async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address:
     except Exception:
         targets = {}
     referral_kb = None
-    if BOT_USERNAME:
+    if BOT_USERNAME and ga["kind"] == "normal":
         invite_url = f"https://t.me/{BOT_USERNAME}?start=join_{gid}_ref_{user.id}"
         referral_kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="🎟 Пригласить друга и получить дополнительный шанс", url=f"https://t.me/share/url?url={urllib.parse.quote(invite_url, safe='')}&text={urllib.parse.quote('Присоединяйся к розыгрышу!', safe='')}")],
