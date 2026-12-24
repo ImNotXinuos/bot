@@ -9,3 +9,5 @@
 .fair-note{margin:0;padding:11px 13px;border:1px solid #343b50;border-radius:11px;background:#111725;color:#b9c3d8;font-size:12px;line-height:1.5}
 
 .claim-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px}.claim-actions button{font-size:10px;padding:7px 8px}.claim-row .danger{color:#ffaaaa;border-color:#60343a}
+
+.editor-form{display:grid;gap:12px}.editor-form label{display:grid;gap:6px;color:#cbd1df;font-size:12px}.editor-form textarea,.editor-form input{width:100%;box-sizing:border-box;background:#101521;color:#f4f6fb;border:1px solid #343c50;border-radius:10px;padding:11px;font:inherit}.editor-form .create-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.preview-result{white-space:pre-wrap;overflow-wrap:anywhere;padding:12px;border:1px solid #343b50;border-radius:12px;background:#101521;color:#e5e9f2;font-size:13px;line-height:1.55}.preview-result:empty{display:none}
