@@ -189,6 +189,79 @@ async def web_giveaways(request):
     return web.json_response({"ok": True, "items": rows})
 
 
+async def web_giveaway_participants(request):
+    gid = int(request.match_info["gid"])
+    await web_owned_giveaway(request, gid)
+    rows = db.execute(
+        """SELECT user_id,name,joined_at,is_winner
+           FROM participants WHERE giveaway_id=?
+           ORDER BY joined_at,user_id""",
+        (gid,)
+    ).fetchall()
+    return web.json_response({"ok": True, "items": rows})
+
+
+async def web_participant_exclude(request):
+    gid = int(request.match_info["gid"])
+    await web_owned_giveaway(request, gid)
+    if get_ga(gid).get("status") != "active":
+        raise web.HTTPConflict(text="Исключать участников можно только до завершения конкурса")
+    try:
+        user_id = int(request.match_info["user_id"])
+    except (TypeError, ValueError):
+        raise web.HTTPBadRequest(text="Некорректный ID участника")
+    data = await request.json()
+    reason = str(data.get("reason") or "").strip()[:300]
+    if len(reason) < 3:
+        raise web.HTTPBadRequest(text="Укажите причину исключения (минимум 3 символа)")
+    row = db.execute(
+        "SELECT device_id,ip_address,is_winner FROM participants WHERE giveaway_id=? AND user_id=?",
+        (gid, user_id)
+    ).fetchone()
+    if not row:
+        raise web.HTTPNotFound(text="Участник не найден")
+    if row["is_winner"]:
+        raise web.HTTPConflict(text="Нельзя исключить победителя после выбора")
+    db.execute(
+        "INSERT OR REPLACE INTO participant_withdrawals(giveaway_id,user_id,device_id,ip_address,withdrawn_at) VALUES(?,?,?,?,?)",
+        (gid, user_id, row.get("device_id") or "", row.get("ip_address") or "", now_ts())
+    )
+    db.execute("DELETE FROM participants WHERE giveaway_id=? AND user_id=?", (gid, user_id))
+    db.commit()
+    log_giveaway_event(gid, "participant_excluded", json.dumps({"user_id":user_id,"reason":reason},ensure_ascii=False))
+    return web.json_response({"ok": True, "message": "Участник исключён"})
+
+
+async def web_claim_status(request):
+    gid = int(request.match_info["gid"])
+    await web_owned_giveaway(request, gid)
+    try:
+        user_id = int(request.match_info["user_id"])
+    except (TypeError, ValueError):
+        raise web.HTTPBadRequest(text="Некорректный ID победителя")
+    data = await request.json()
+    new_status = str(data.get("status") or "")
+    allowed = {"contacted": "С организатором связались", "agreed": "Получение согласовано"}
+    if new_status not in allowed:
+        raise web.HTTPBadRequest(text="Неизвестный этап выдачи")
+    winner = db.execute(
+        "SELECT 1 FROM participants WHERE giveaway_id=? AND user_id=? AND is_winner=1",
+        (gid, user_id)
+    ).fetchone()
+    if not winner:
+        raise web.HTTPNotFound(text="Победитель не найден")
+    stamp = now_ts()
+    db.execute(
+        """INSERT INTO winner_claims(giveaway_id,user_id,due_at,status,created_at)
+           VALUES(?,?,? ,?,?)
+           ON CONFLICT(giveaway_id,user_id) DO UPDATE SET status=excluded.status""",
+        (gid, user_id, stamp, new_status, stamp)
+    )
+    db.commit()
+    log_giveaway_event(gid, "prize_status_changed", json.dumps({"user_id":user_id,"status":new_status},ensure_ascii=False))
+    return web.json_response({"ok": True, "message": allowed[new_status]})
+
+
 async def web_giveaway_claims(request):
     gid = int(request.match_info["gid"])
     await web_owned_giveaway(request, gid)
@@ -477,6 +550,9 @@ async def start_webapp(bot):
     app.router.add_post("/api/participation/{gid}/withdraw", web_withdraw_participation)
     app.router.add_get("/api/giveaways", web_giveaways)
     app.router.add_get("/api/giveaways/{gid}/claims", web_giveaway_claims)
+    app.router.add_get("/api/giveaways/{gid}/participants", web_giveaway_participants)
+    app.router.add_post("/api/giveaways/{gid}/participants/{user_id}/exclude", web_participant_exclude)
+    app.router.add_post("/api/giveaways/{gid}/claims/{user_id}/status", web_claim_status)
     app.router.add_post("/api/giveaways/{gid}/claims/{user_id}/issue", web_claim_issue)
     app.router.add_post("/api/upload-photo", web_upload_photo)
     app.router.add_get("/api/giveaways/{gid}/preview", web_preview)
