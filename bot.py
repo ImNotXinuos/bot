@@ -904,7 +904,25 @@ async def finish_timed(bot: Bot, gid: int):
     if not ga or ga["status"] != "active":
         return
     users = db.execute("SELECT user_id FROM participants WHERE giveaway_id=?", (gid,)).fetchall()
-    chosen = random.sample([u["user_id"] for u in users], min(ga["winners_cnt"], len(users)))
+    # Один базовый билет у каждого участника + один билет за каждого успешно приглашённого.
+    weights = {
+        row["referrer_user_id"]: 0 for row in db.execute(
+            "SELECT referrer_user_id, COUNT(*) AS c FROM giveaway_referrals WHERE giveaway_id=? GROUP BY referrer_user_id",
+            (gid,)
+        ).fetchall()
+    }
+    for row in db.execute(
+        "SELECT referrer_user_id, COUNT(*) AS c FROM giveaway_referrals WHERE giveaway_id=? GROUP BY referrer_user_id",
+        (gid,)
+    ).fetchall():
+        weights[row["referrer_user_id"]] = int(row["c"])
+    pool = [row["user_id"] for row in users]
+    chosen = []
+    for _ in range(min(ga["winners_cnt"], len(pool))):
+        ticket_weights = [1 + weights.get(uid, 0) for uid in pool]
+        picked = random.choices(pool, weights=ticket_weights, k=1)[0]
+        chosen.append(picked)
+        pool.remove(picked)
     for uid in chosen:
         db.execute("UPDATE participants SET is_winner=1 WHERE giveaway_id=? AND user_id=?", (gid, uid))
     db.execute("UPDATE giveaways SET status='finished' WHERE id=?", (gid,))
@@ -1296,7 +1314,8 @@ async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address:
             for ch_data in unsub_channels_info:
                 sub_buttons.append([InlineKeyboardButton(text=f"📢 {ch_data['title']}", url=ch_data["url"])])
 
-            sub_buttons.append([InlineKeyboardButton(text="🔄 Проверить подписку", url=f"https://t.me/{BOT_USERNAME}?start=join_{gid}")])
+            retry_payload = f"join_{gid}_ref_{referrer_id}" if referrer_id else f"join_{gid}"
+            sub_buttons.append([InlineKeyboardButton(text="🔄 Проверить подписку", url=f"https://t.me/{BOT_USERNAME}?start={retry_payload}")])
             sub_kb = InlineKeyboardMarkup(inline_keyboard=sub_buttons)
 
             return await send_func(
@@ -1321,6 +1340,12 @@ async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address:
     existing_user = db.execute("SELECT user_id FROM participants WHERE giveaway_id=? AND user_id=?",
                                (gid, user.id)).fetchone()
     if existing_user:
+        if BOT_USERNAME and ga["kind"] == "normal":
+            invite_url = f"https://t.me/{BOT_USERNAME}?start=join_{gid}_ref_{user.id}"
+            share_url = f"https://t.me/share/url?url={urllib.parse.quote(invite_url, safe='')}&text={urllib.parse.quote('Присоединяйся к розыгрышу!', safe='')}"
+            invite_kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🎟 Пригласить друга и получить дополнительный шанс", url=share_url)]])
+            invited = db.execute("SELECT COUNT(*) AS c FROM giveaway_referrals WHERE giveaway_id=? AND referrer_user_id=?", (gid, user.id)).fetchone()["c"]
+            return await send_func(f"✅ <b>Вы уже участвуете в этом розыгрыше!</b>\n\n🎟 Приглашённые участники: <b>{invited}</b>. За каждого — дополнительный шанс.", invite_kb)
         return await send_func("✅ <b>Вы уже участвуете в этом розыгрыше!</b>\n\nЖелаем удачи!", back_kb)
 
     # Анти-мультиаккаунт: проверка по Device UUID (обходит VPN и смену сетей)
