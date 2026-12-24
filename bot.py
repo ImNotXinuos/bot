@@ -907,12 +907,19 @@ async def finish_timed(bot: Bot, gid: int):
         db.execute("UPDATE giveaways SET status='results_pending' WHERE id=?", (gid,))
         db.commit()
 
+    claim_minutes = int(ga.get("claim_minutes") or 0)
     for uid in chosen:
         try:
-            await bot.send_message(uid, "🎉 Поздравляем! Вы победили в розыгрыше. "
-                                        "С вами свяжутся организаторы.")
+            if claim_minutes > 0:
+                due_at = now_ts() + claim_minutes * 60
+                db.execute("INSERT OR REPLACE INTO winner_claims(giveaway_id,user_id,due_at,status,created_at) VALUES(?,?,?,'pending',?)", (gid, uid, due_at, now_ts()))
+                db.commit()
+                claim_kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🎁 Подтвердить получение приза", callback_data=f"claim:{gid}:yes")]])
+                await bot.send_message(uid, f"🎉 Поздравляем! Вы победили в розыгрыше #{gid}.\nПодтвердите получение приза в течение {claim_minutes} мин. Если не подтвердите вовремя, будет выбран другой победитель.", reply_markup=claim_kb)
+            else:
+                await bot.send_message(uid, "🎉 Поздравляем! Вы победили в розыгрыше. С вами свяжутся организаторы.")
         except Exception:
-            pass
+            log.exception("Не удалось уведомить победителя %s розыгрыша #%s", uid, gid)
 
 
 async def reroll_winners(bot: Bot, gid: int) -> tuple[bool, str, list[int]]:
