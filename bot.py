@@ -429,8 +429,10 @@ async def web_edit_giveaway(request):
     current_count = count_participants(gid)
     if max_participants is not None and max_participants < current_count:
         raise web.HTTPBadRequest(text="Нельзя установить лимит меньше текущего числа участников")
-    if ga["kind"] == "normal" and (not end_at or end_at <= now_ts()):
+    if ga["kind"] == "normal" and end_at and end_at <= now_ts():
         raise web.HTTPBadRequest(text="Дата итогов должна быть в будущем")
+    if ga["kind"] == "normal" and not end_at and max_participants is None and not targets:
+        raise web.HTTPBadRequest(text="Нужно хотя бы одно условие завершения: время, лимит участников или порог подписчиков")
     if end_at and end_at <= post_at:
         raise web.HTTPBadRequest(text="Итоги должны быть позже публикации")
     # Основной канал остаётся неизменным; редактируются дополнительные площадки и пороги.
