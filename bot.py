@@ -995,15 +995,15 @@ def verify_installation_proof(gid: int, user_id: int, device_id: str | None,
         der=encode_dss_signature(int.from_bytes(raw[:32],"big"),int.from_bytes(raw[32:],"big"))
         pub.verify(der,msg,ec.ECDSA(hashes.SHA256()))
         fp=hashlib.sha256(xr+yr).hexdigest()
-        if installation_id:
-            ih=_anti_twin_identifier_hash("installation:"+installation_id); stamp=now_ts()
-            db.execute("INSERT OR IGNORE INTO installation_key_registry(installation_hash,key_fingerprint,first_seen,last_seen,last_user_id) VALUES(?,?,?,?,?)",(ih,fp,stamp,stamp,user_id))
-            db.execute("UPDATE installation_key_registry SET last_seen=?,last_user_id=? WHERE installation_hash=? AND key_fingerprint=?",(stamp,user_id,ih,fp))
         nh=_anti_twin_identifier_hash("nonce:"+nonce)
         db.execute("BEGIN IMMEDIATE")
         try:
             db.execute("DELETE FROM installation_key_nonces WHERE expires_at<?",(now_ts(),))
             db.execute("INSERT INTO installation_key_nonces(nonce_hash,expires_at) VALUES(?,?)",(nh,now_ts()+600))
+            if installation_id:
+                ih=_anti_twin_identifier_hash("installation:"+installation_id); stamp=now_ts()
+                db.execute("INSERT OR IGNORE INTO installation_key_registry(installation_hash,key_fingerprint,first_seen,last_seen,last_user_id) VALUES(?,?,?,?,?)",(ih,fp,stamp,stamp,user_id))
+                db.execute("UPDATE installation_key_registry SET last_seen=?,last_user_id=? WHERE installation_hash=? AND key_fingerprint=?",(stamp,user_id,ih,fp))
             db.commit()
         except sqlite3.IntegrityError:
             db.rollback(); return False,"replayed_nonce"
