@@ -1032,6 +1032,18 @@ def claim_device_for_join(gid: int, user_id: int, device_id: str | None,
     if installation_id:
         identifiers.append(("installation_id", installation_id))
 
+    existing_user_hashes = {
+        row["identifier_hash"] for row in db.execute(
+            "SELECT identifier_hash FROM giveaway_device_claims WHERE giveaway_id=? AND user_id=?",
+            (gid, user_id)
+        ).fetchall()
+    }
+    current_hashes = {_anti_twin_identifier_hash(value) for _, value in identifiers}
+    # Один Telegram-аккаунт также закрепляется за тем же устройством в рамках конкурса.
+    # Если участник отменил участие, смена устройства не создаёт новую попытку участия.
+    if existing_user_hashes and not (existing_user_hashes & current_hashes):
+        return user_id
+
     for kind, value in identifiers:
         digest = _anti_twin_identifier_hash(value)
         conflict = db.execute(
@@ -2148,7 +2160,10 @@ async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address:
                         "attempted_user_id": user.id, "linked_user_id": conflict_user,
                         "identifier_types": [name for name, value in (("device_uuid", device_id), ("installation_id", installation_id)) if value]
                     }, ensure_ascii=False))
-                    return await send_func("❌ <b>С этого устройства в этом конкурсе уже зарегистрирован другой аккаунт.</b>", back_kb)
+                    return await send_func(
+                        "❌ <b>Это устройство или Telegram-аккаунт уже привязаны к другому участию в этом конкурсе.</b>",
+                        back_kb
+                    )
                 db.execute("INSERT INTO participants (giveaway_id, user_id, name, joined_at, is_winner, ip_address, device_id) VALUES (?,?,?,?,1,?,?)",
                            (gid, user.id, user.full_name, now_ts(), ip_address, device_id))
                 db.execute("UPDATE giveaways SET status='finished' WHERE id=?", (gid,))
@@ -2181,7 +2196,10 @@ async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address:
                 "attempted_user_id": user.id, "linked_user_id": conflict_user,
                 "identifier_types": [name for name, value in (("device_uuid", device_id), ("installation_id", installation_id)) if value]
             }, ensure_ascii=False))
-            return await send_func("❌ <b>С этого устройства в этом конкурсе уже зарегистрирован другой аккаунт.</b>", back_kb)
+            return await send_func(
+                        "❌ <b>Это устройство или Telegram-аккаунт уже привязаны к другому участию в этом конкурсе.</b>",
+                        back_kb
+                    )
         cur = db.execute(
             "INSERT INTO participants (giveaway_id, user_id, name, joined_at, is_winner, ip_address, device_id) VALUES (?,?,?,?,0,?,?)",
             (gid, user.id, user.full_name, now_ts(), ip_address, device_id)
