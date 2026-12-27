@@ -367,6 +367,7 @@ async def web_global_blacklist(request):
     if request.method == "GET":
         users = db.execute("SELECT user_id,reason,created_by,created_at,active FROM anti_twin_global_blacklist ORDER BY created_at DESC LIMIT 500").fetchall()
         identifiers = db.execute("SELECT identifier_hash,identifier_type,substr(identifier_hash,1,12) AS fingerprint,reason,created_by,created_at,active FROM anti_twin_global_identifier_blacklist ORDER BY created_at DESC LIMIT 500").fetchall()
+        usernames = db.execute("SELECT username,reason,created_by,created_at,active FROM anti_twin_global_username_blacklist ORDER BY created_at DESC LIMIT 500").fetchall()
         known_identifiers = db.execute("""
             SELECT r.identifier_hash,r.identifier_type,
                    substr(r.identifier_hash,1,12) AS fingerprint,
@@ -378,7 +379,7 @@ async def web_global_blacklist(request):
             GROUP BY r.identifier_hash,r.identifier_type,r.last_seen
             ORDER BY r.last_seen DESC LIMIT 500
         """).fetchall()
-        return web.json_response({"ok":True,"users":users,"identifiers":identifiers,"known_identifiers":known_identifiers})
+        return web.json_response({"ok":True,"users":users,"identifiers":identifiers,"known_identifiers":known_identifiers,"usernames":usernames})
     data = await request.json()
     action = str(data.get("action") or "")
     reason = str(data.get("reason") or "").strip()[:300]
@@ -400,6 +401,23 @@ async def web_global_blacklist(request):
         db.execute("UPDATE anti_twin_global_blacklist SET active=0 WHERE user_id=?",(target,))
         db.commit()
         return web.json_response({"ok":True,"message":"Глобальная блокировка аккаунта снята"})
+    if action == "add_username":
+        username = str(data.get("username") or "").strip().lstrip("@").lower()
+        if not re.fullmatch(r"[a-z0-9_]{5,32}", username):
+            raise web.HTTPBadRequest(text="Некорректный username. Укажите от 5 до 32 символов: латиница, цифры или _")
+        if len(reason) < 3:
+            raise web.HTTPBadRequest(text="Укажите причину (минимум 3 символа)")
+        db.execute("""INSERT INTO anti_twin_global_username_blacklist(username,reason,created_by,created_at,active)
+                      VALUES(?,?,?,?,1) ON CONFLICT(username) DO UPDATE SET reason=excluded.reason,
+                      created_by=excluded.created_by,created_at=excluded.created_at,active=1""",
+                   (username,reason,OWNER_ID,now_ts()))
+        db.commit()
+        return web.json_response({"ok":True,"message":"Username добавлен в глобальный блок-лист"})
+    if action == "remove_username":
+        username = str(data.get("username") or "").strip().lstrip("@").lower()
+        db.execute("UPDATE anti_twin_global_username_blacklist SET active=0 WHERE username=?",(username,))
+        db.commit()
+        return web.json_response({"ok":True,"message":"Блокировка username снята"})
     if action == "add_identifier":
         kind = str(data.get("identifier_type") or "")
         raw = str(data.get("identifier") or "").strip().lower()
@@ -443,9 +461,13 @@ async def web_global_blacklist(request):
     raise web.HTTPBadRequest(text="Неизвестная операция")
 
 
-def global_blacklist_match(user_id: int, device_id: str | None, installation_id: str | None):
+def global_blacklist_match(user_id: int, device_id: str | None, installation_id: str | None, username: str | None = None):
     row = db.execute("SELECT reason FROM anti_twin_global_blacklist WHERE user_id=? AND active=1",(user_id,)).fetchone()
     if row: return {"type":"account","reason":row["reason"]}
+    normalized_username = str(username or "").strip().lstrip("@").lower()
+    if normalized_username:
+        row = db.execute("SELECT reason FROM anti_twin_global_username_blacklist WHERE username=? AND active=1",(normalized_username,)).fetchone()
+        if row: return {"type":"username","reason":row["reason"]}
     for kind, raw in (("device_uuid",device_id),("installation_id",installation_id)):
         if raw:
             digest = _anti_twin_identifier_hash(raw)
@@ -499,7 +521,7 @@ async def web_join(request):
     if not proof_ok:
         log_giveaway_event(gid,"anti_twin_proof_rejected",json.dumps({"user_id":user.id,"reason":proof_status},ensure_ascii=False))
         raise web.HTTPBadRequest(text="Не удалось подтвердить ключ установки. Обновите приложение и попробуйте снова.")
-    global_block = global_blacklist_match(user.id, device_id, installation_id)
+    global_block = global_blacklist_match(user.id, device_id, installation_id, user_data.get("username"))
     if global_block:
         log_giveaway_event(gid, "anti_twin_global_blacklist_blocked", json.dumps({
             "user_id": user.id, "match_type": global_block["type"]
@@ -571,8 +593,9 @@ async def web_giveaway_participants(request):
     gid = int(request.match_info["gid"])
     await web_owned_giveaway(request, gid)
     rows = db.execute(
-        """SELECT user_id,name,joined_at,is_winner
-           FROM participants WHERE giveaway_id=?
+        """SELECT p.user_id,p.name,p.joined_at,p.is_winner,
+                  EXISTS(SELECT 1 FROM anti_twin_global_blacklist b WHERE b.user_id=p.user_id AND b.active=1) AS is_globally_blocked
+           FROM participants p WHERE p.giveaway_id=?
            ORDER BY joined_at,user_id""",
         (gid,)
     ).fetchall()
@@ -1433,6 +1456,10 @@ CREATE TABLE IF NOT EXISTS anti_twin_global_blacklist (
 CREATE TABLE IF NOT EXISTS anti_twin_global_identifier_blacklist (
  identifier_hash TEXT PRIMARY KEY, identifier_type TEXT NOT NULL, reason TEXT NOT NULL,
  created_by INTEGER NOT NULL, created_at INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS anti_twin_global_username_blacklist (
+ username TEXT PRIMARY KEY, reason TEXT NOT NULL, created_by INTEGER NOT NULL,
+ created_at INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_global_blacklist_active ON anti_twin_global_blacklist(active,user_id);
 CREATE TABLE IF NOT EXISTS anti_twin_passkeys (
