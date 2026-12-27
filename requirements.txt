@@ -2,3 +2,4 @@ aiogram
 aiohttp
 python-dotenv
 tzdata
+cryptography>=41.0.0
