@@ -559,32 +559,6 @@ async def web_edit_giveaway(request):
     return web.json_response({"ok": True, "message": "Изменения сохранены"})
 
 
-async def web_preview_draft(request):
-    data = await request.json()
-    kind = str(data.get("kind") or "normal")
-    if kind not in ("normal", "quick"):
-        raise web.HTTPBadRequest(text="Некорректный тип конкурса")
-    try:
-        winners = max(1, min(100, int(data.get("winners_cnt") or 1)))
-        limit = int(data.get("max_participants") or 0) or None
-    except (TypeError, ValueError):
-        raise web.HTTPBadRequest(text="Проверьте число победителей и лимит")
-    draft = {"id": 0, "kind": kind, "text": str(data.get("text") or "").strip(),
-             "winners_cnt": winners, "max_participants": limit, "button": str(data.get("button") or "Участвовать"),
-             "sub_targets_json": ""}
-    if not draft["text"]:
-        raise web.HTTPBadRequest(text="Введите текст конкурса для предпросмотра")
-    return web.json_response({"ok": True, "caption": post_caption(draft), "button": draft["button"], "photo": bool(data.get("photo"))})
-
-
-async def web_preview(request):
-    gid = int(request.match_info["gid"])
-    ga = await web_owned_giveaway(request, gid)
-    return web.json_response({"ok": True, "preview": {
-        "id": ga["id"], "caption": post_caption(ga), "channel": ga["channel_id"],
-        "button": ga["button"], "photo": bool(ga.get("photo")), "status": ga["status"]
-    }})
-
 async def web_action(request):
     gid = int(request.match_info["gid"])
     ga = await web_owned_giveaway(request, gid)
@@ -774,18 +748,6 @@ async def web_create_giveaway(request):
     return web.json_response({"ok": True, "id": gid, "message": message})
 
 
-async def web_export(request):
-    gid = int(request.match_info["gid"])
-    await web_owned_giveaway(request, gid)
-    rows = db.execute("SELECT user_id,name,joined_at,is_winner FROM participants WHERE giveaway_id=? ORDER BY joined_at", (gid,)).fetchall()
-    import csv, io
-    output = io.StringIO()
-    writer = csv.writer(output)
-    writer.writerow(["telegram_id","name","joined_at","winner"])
-    for row in rows:
-        writer.writerow([row["user_id"],row["name"] or "",fmt_ts(row["joined_at"]) if row["joined_at"] else "","yes" if row["is_winner"] else "no"])
-    return web.Response(body=("\ufeff"+output.getvalue()).encode("utf-8"), content_type="text/csv", headers={"Content-Disposition": 'attachment; filename="giveaway-'+str(gid)+'-participants.csv"'})
-
 async def web_events(request):
     gid = int(request.match_info["gid"])
     await web_owned_giveaway(request, gid)
@@ -807,10 +769,7 @@ async def start_webapp(bot):
     app.router.add_get("/api/giveaways/{gid}/device-review", web_device_review)
     app.router.add_post("/api/giveaways/{gid}/participants/{user_id}/exclude", web_participant_exclude)
     app.router.add_post("/api/upload-photo", web_upload_photo)
-    app.router.add_get("/api/giveaways/{gid}/preview", web_preview)
     app.router.add_put("/api/giveaways/{gid}", web_edit_giveaway)
-    app.router.add_post("/api/preview-draft", web_preview_draft)
-    app.router.add_get("/api/giveaways/{gid}/export", web_export)
     app.router.add_post("/api/giveaways/{gid}/{action}", web_action)
     app.router.add_post("/api/check-channel", web_check_channel)
     app.router.add_post("/api/giveaways", web_create_giveaway)
@@ -1227,7 +1186,6 @@ def post_caption(ga) -> str:
                         target_count = int(info["base_count"]) + int(info["target_gain"])
                     display_name = info.get("display") or str(ch)
                     if target_count:
-                        body += f"\n👥 Для подведения итогов необходимо подписчиков в {html.escape(str(display_name))}: <b>{target_count}</b>"
             except Exception:
                 log.exception("Не удалось сформировать подпись порога подписчиков для розыгрыша")
         if ga.get("end_at"):
