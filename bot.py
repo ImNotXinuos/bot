@@ -1548,30 +1548,24 @@ def claim_device_for_join(gid: int, user_id: int, device_id: str | None,
                 record_anti_twin_link(int(legacy["user_id"]),user_id,gid,"device_uuid")
                 return int(legacy["user_id"])
 
-    # IP сам по себе не блокирует. Сверяем его с отпечатком доступных
-    # характеристик браузера/устройства; одинаковый IP с другим устройством разрешён.
+    # Жёсткое правило: в рамках одного конкурса один публичный IP — один Telegram-аккаунт.
+    # Отпечаток устройства не учитывается; ранее сохранённые IP+metadata claims тоже
+    # считаются занятыми, поэтому переход на эту схему не сбрасывает старые блокировки.
     ip_device_hashes = None
-    if ip_address and metadata:
-        stable_metadata = {
-            key: str(metadata.get(key) or "").strip().lower()
-            for key in ("user_agent", "platform", "language")
-        }
-        if stable_metadata["user_agent"] and stable_metadata["platform"]:
-            ip_hash = _anti_twin_identifier_hash("ip:" + ip_address)
-            metadata_hash = _anti_twin_identifier_hash(
-                "device-metadata:" + json.dumps(stable_metadata, sort_keys=True, separators=(",", ":"))
-            )
-            ip_device_hashes = (ip_hash, metadata_hash)
-            ip_conflict = db.execute(
-                "SELECT user_id FROM giveaway_ip_device_claims "
-                "WHERE giveaway_id=? AND ip_hash=? AND metadata_hash=? AND user_id!=?",
-                (gid, ip_hash, metadata_hash, user_id)
-            ).fetchone()
-            if ip_conflict:
-                conflict_user = int(ip_conflict["user_id"])
-                record_anti_twin_link(user_id, conflict_user, gid, "ip_device_match")
-                record_anti_twin_link(conflict_user, user_id, gid, "ip_device_match")
-                return conflict_user
+    if ip_address:
+        ip_hash = _anti_twin_identifier_hash("ip:" + ip_address)
+        ip_conflict = db.execute(
+            "SELECT user_id FROM giveaway_ip_device_claims "
+            "WHERE giveaway_id=? AND ip_hash=? AND user_id!=? LIMIT 1",
+            (gid, ip_hash, user_id)
+        ).fetchone()
+        if ip_conflict:
+            conflict_user = int(ip_conflict["user_id"])
+            record_anti_twin_link(user_id, conflict_user, gid, "ip_match")
+            record_anti_twin_link(conflict_user, user_id, gid, "ip_match")
+            return conflict_user
+        # Фиксированный metadata_hash делает IP уникальным независимо от устройства.
+        ip_device_hashes = (ip_hash, _anti_twin_identifier_hash("ip-only-claim"))
 
     stamp = now_ts()
     if ip_device_hashes:
