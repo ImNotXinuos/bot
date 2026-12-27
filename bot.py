@@ -1998,6 +1998,16 @@ async def on_leave(cb: CallbackQuery, bot: Bot):
 @router.callback_query(F.data.startswith("join:"))
 async def on_join(cb: CallbackQuery, bot: Bot):
     gid = int(cb.data.split(":")[1])
+    ga = get_ga(gid)
+    if WEBAPP_URL and ga and ga.get("status") == "active":
+        from aiogram.types import WebAppInfo
+        join_url = WEBAPP_URL + ("&" if "?" in WEBAPP_URL else "?") + f"join={gid}"
+        markup = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="📱 Открыть участие", web_app=WebAppInfo(url=join_url))
+        ]])
+        await cb.answer()
+        await cb.message.answer("Для регистрации откройте защищённую форму участия:", reply_markup=markup)
+        return
     async def reply(msg: str, kb_markup):
         await cb.answer(msg.replace("<b>", "").replace("</b>", "")[:200], show_alert=True)
     await process_join_user(bot, gid, cb.from_user, reply)
