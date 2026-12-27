@@ -91,36 +91,56 @@ WEBAPP_HOST = os.getenv("WEBAPP_HOST", "0.0.0.0").strip()
 WEBAPP_PORT = int(os.getenv("SERVER_PORT", os.getenv("PORT", os.getenv("WEBAPP_PORT", "10000"))))
 
 def validate_telegram_init_data(init_data: str):
-    """Проверка подписи Telegram Mini App initData по Bot Token."""
-    if not init_data or len(init_data) > 8192:
-        return None
+    """Проверяет подпись Telegram Mini App initData и возвращает безопасный код причины отказа."""
+    if not init_data:
+        return None, "empty_init_data"
+    if len(init_data) > 8192:
+        return None, "init_data_too_large"
     try:
         pairs = dict(urllib.parse.parse_qsl(init_data, keep_blank_values=True, strict_parsing=True))
-        received_hash = pairs.pop("hash", "")
-        if not received_hash:
-            return None
-        check_string = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
-        secret_key = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
-        calculated = hmac.new(secret_key, check_string.encode(), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(calculated, received_hash):
-            return None
-        auth_date = int(pairs.get("auth_date", "0"))
-        if not auth_date or abs(now_ts() - auth_date) > 86400:
-            return None
-        user = json.loads(pairs.get("user", "{}"))
-        return user if isinstance(user, dict) and user.get("id") else None
     except Exception:
-        return None
+        return None, "malformed_init_data"
+    received_hash = pairs.pop("hash", "")
+    if not received_hash:
+        return None, "missing_hash"
+    check_string = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
+    secret_key = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
+    calculated = hmac.new(secret_key, check_string.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(calculated, received_hash):
+        return None, "invalid_signature"
+    try:
+        auth_date = int(pairs.get("auth_date", "0"))
+    except (TypeError, ValueError):
+        return None, "invalid_auth_date"
+    if not auth_date or abs(now_ts() - auth_date) > 86400:
+        return None, "expired_auth_data"
+    try:
+        user = json.loads(pairs.get("user", "{}"))
+    except (TypeError, ValueError):
+        return None, "invalid_user"
+    if not isinstance(user, dict) or not user.get("id"):
+        return None, "invalid_user"
+    return user, None
 
 @web.middleware
 async def miniapp_auth(request, handler):
     if request.path in ("/", "/favicon.ico") or request.path.startswith("/assets/") or request.path.startswith("/media/giveaway/") or request.path == "/health":
         return await handler(request)
     raw = request.headers.get("Authorization", "")
-    init_data = raw.removeprefix("tma ").strip()
-    user = validate_telegram_init_data(init_data)
+    if not raw.startswith("tma "):
+        user, reason = None, "missing_tma_authorization"
+    else:
+        user, reason = validate_telegram_init_data(raw[4:].strip())
     if not user:
-        return web.json_response({"ok": False, "error": "Telegram authorization required"}, status=401)
+        # Не записываем initData, Telegram ID, подпись или токен в логи.
+        log.warning("Mini App auth rejected: reason=%s path=%s origin=%s",
+                    reason, request.path, request.headers.get("Origin", "")[:160])
+        return web.json_response({
+            "ok": False,
+            "error": "Telegram authorization required",
+            "reason": reason,
+            "message": "Не удалось подтвердить вход через Telegram. Закройте Mini App и откройте его заново кнопкой в боте."
+        }, status=401)
     request["tg_user"] = user
     return await handler(request)
 
