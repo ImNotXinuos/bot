@@ -113,7 +113,7 @@ def validate_telegram_init_data(init_data: str):
 
 @web.middleware
 async def miniapp_auth(request, handler):
-    if request.path in ("/", "/favicon.ico") or request.path.startswith("/assets/") or request.path == "/health":
+    if request.path in ("/", "/favicon.ico") or request.path.startswith("/assets/") or request.path.startswith("/media/giveaway/") or request.path == "/health":
         return await handler(request)
     raw = request.headers.get("Authorization", "")
     init_data = raw.removeprefix("tma ").strip()
@@ -630,7 +630,54 @@ async def web_giveaways(request):
         "(SELECT COUNT(*) FROM winner_claims wc WHERE wc.giveaway_id=g.id) AS claims_count "
         "FROM giveaways g WHERE g.created_by=? ORDER BY g.id DESC LIMIT 100", (uid,)
     ).fetchall()
-    return web.json_response({"ok": True, "items": rows})
+    items = []
+    for row in rows:
+        item = dict(row)
+        photo = str(item.get("photo") or "")
+        if photo.startswith("upload:"):
+            try:
+                upload_id = int(photo.split(":", 1)[1])
+            except (TypeError, ValueError):
+                upload_id = 0
+            if upload_id:
+                expires = now_ts() + 30 * 24 * 60 * 60
+                payload = f"{uid}.{upload_id}.{expires}"
+                signature = hmac.new(
+                    ANTI_TWIN_SECRET.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256
+                ).hexdigest()
+                item["photo_url"] = f"/media/giveaway/{payload}.{signature}"
+        elif photo.startswith(("https://", "http://")):
+            item["photo_url"] = photo
+        items.append(item)
+    return web.json_response({"ok": True, "items": items})
+
+
+async def web_giveaway_image(request):
+    token = str(request.match_info.get("token") or "")
+    try:
+        uid_s, upload_id_s, expires_s, signature = token.split(".", 3)
+        uid, upload_id, expires = int(uid_s), int(upload_id_s), int(expires_s)
+    except (TypeError, ValueError):
+        raise web.HTTPNotFound(text="Изображение не найдено")
+    if expires < now_ts() or expires > now_ts() + 31 * 24 * 60 * 60:
+        raise web.HTTPNotFound(text="Срок ссылки на изображение истёк")
+    payload = f"{uid}.{upload_id}.{expires}"
+    expected = hmac.new(
+        ANTI_TWIN_SECRET.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    if not hmac.compare_digest(signature, expected):
+        raise web.HTTPNotFound(text="Изображение не найдено")
+    row = db.execute(
+        "SELECT image_data,filename,mime_type FROM giveaway_uploads WHERE id=? AND owner_id=?",
+        (upload_id, uid)
+    ).fetchone()
+    if not row:
+        raise web.HTTPNotFound(text="Изображение не найдено")
+    return web.Response(
+        body=row["image_data"],
+        content_type=row["mime_type"],
+        headers={"Cache-Control": "private, max-age=86400", "X-Content-Type-Options": "nosniff"}
+    )
 
 
 async def web_giveaway_participants(request):
@@ -1270,6 +1317,7 @@ async def start_webapp(bot):
     app.router.add_post("/api/security/passkey/auth/verify", web_passkey_auth_verify)
     app.router.add_route("*", "/api/anti-twin/channel-blacklist", web_channel_blacklist)
     app.router.add_post("/api/join", web_join)
+    app.router.add_get("/media/giveaway/{token}", web_giveaway_image)
     app.router.add_get("/api/giveaways", web_giveaways)
     app.router.add_get("/api/giveaways/{gid}/participants", web_giveaway_participants)
     app.router.add_get("/api/giveaways/{gid}/device-review", web_device_review)
