@@ -1722,7 +1722,6 @@ def post_caption(ga) -> str:
                     if target_count is None and info.get("target_gain") is not None and info.get("base_count") is not None:
                         target_count = int(info["base_count"]) + int(info["target_gain"])
                     display_name = info.get("display") or str(ch)
-                    if target_count:
             except Exception:
                 log.exception("Не удалось сформировать подпись порога подписчиков для розыгрыша")
         if ga.get("end_at"):
