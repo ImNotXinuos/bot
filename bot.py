@@ -143,6 +143,10 @@ async def web_join(request):
         except (ValueError, AttributeError):
             raise web.HTTPBadRequest(text="Некорректный идентификатор устройства")
 
+    ga = get_ga(gid)
+    if not ga or ga.get("status") != "active":
+        raise web.HTTPConflict(text="Этот конкурс уже завершён или недоступен")
+
     user_data = request["tg_user"]
     user = SimpleNamespace(
         id=int(user_data["id"]),
