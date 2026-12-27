@@ -361,104 +361,134 @@ async def web_passkey_auth_verify(request):
     return web.json_response({"ok": True, "step_up_token": token, "method": "passkey"})
 
 
-async def web_global_blacklist(request):
-    if int(request["tg_user"]["id"]) != OWNER_ID:
-        raise web.HTTPForbidden(text="Доступ только владельцу бота")
+async def resolve_channel_scope(bot, raw_channel):
+    raw = str(raw_channel or "").strip()
+    if not raw:
+        raise web.HTTPBadRequest(text="Не указан канал")
+    try:
+        chat = await bot.get_chat(raw)
+    except Exception:
+        raise web.HTTPBadRequest(text="Не удалось найти канал. Проверьте @username или добавьте бота администратором.")
+    return str(chat.id), (getattr(chat, "title", None) or getattr(chat, "username", None) or raw)
+
+
+async def verify_channel_block_admin(request, raw_channel):
+    bot = request.app["bot"]
+    uid = int(request["tg_user"]["id"])
+    channel_key, title = await resolve_channel_scope(bot, raw_channel)
+    try:
+        me = await bot.get_me()
+        bot_member = await bot.get_chat_member(int(channel_key), me.id)
+        admin_member = await bot.get_chat_member(int(channel_key), uid)
+    except Exception:
+        raise web.HTTPForbidden(text="Бот должен быть администратором канала, а у вас должны быть права администратора.")
+    if getattr(bot_member, "status", "") not in ("administrator", "creator"):
+        raise web.HTTPForbidden(text="Бот не является администратором этого канала.")
+    if getattr(admin_member, "status", "") not in ("administrator", "creator"):
+        raise web.HTTPForbidden(text="Управлять блокировками могут только администраторы этого канала.")
+    return channel_key, title
+
+
+async def web_channel_blacklist(request):
+    uid = int(request["tg_user"]["id"])
+    bot = request.app["bot"]
     if request.method == "GET":
-        users = db.execute("SELECT user_id,reason,created_by,created_at,active FROM anti_twin_global_blacklist ORDER BY created_at DESC LIMIT 500").fetchall()
-        identifiers = db.execute("SELECT identifier_hash,identifier_type,substr(identifier_hash,1,12) AS fingerprint,reason,created_by,created_at,active FROM anti_twin_global_identifier_blacklist ORDER BY created_at DESC LIMIT 500").fetchall()
-        usernames = db.execute("SELECT username,reason,created_by,created_at,active FROM anti_twin_global_username_blacklist ORDER BY created_at DESC LIMIT 500").fetchall()
-        known_identifiers = db.execute("""
-            SELECT r.identifier_hash,r.identifier_type,
-                   substr(r.identifier_hash,1,12) AS fingerprint,
-                   r.last_seen,
-                   COUNT(DISTINCT a.user_id) AS account_count,
-                   GROUP_CONCAT(DISTINCT a.user_id) AS linked_user_ids
+        raw_channel = request.query.get("channel_id", "").strip()
+        if not raw_channel:
+            candidates = db.execute(
+                "SELECT DISTINCT channel_id FROM giveaways WHERE created_by=? ORDER BY channel_id", (uid,)
+            ).fetchall()
+            channels = []
+            for item in candidates:
+                try:
+                    key, title = await verify_channel_block_admin(request, item["channel_id"])
+                    if not any(x["channel_id"] == key for x in channels):
+                        channels.append({"channel_id": key, "title": title})
+                except web.HTTPException:
+                    continue
+            return web.json_response({"ok": True, "channels": channels})
+        channel_key, title = await verify_channel_block_admin(request, raw_channel)
+        users = db.execute("SELECT user_id,reason,created_at,active FROM anti_twin_channel_user_blacklist WHERE channel_id=? ORDER BY created_at DESC LIMIT 500",(channel_key,)).fetchall()
+        usernames = db.execute("SELECT username,reason,created_at,active FROM anti_twin_channel_username_blacklist WHERE channel_id=? ORDER BY created_at DESC LIMIT 500",(channel_key,)).fetchall()
+        identifiers = db.execute("SELECT identifier_hash,identifier_type,substr(identifier_hash,1,12) AS fingerprint,reason,created_at,active FROM anti_twin_channel_identifier_blacklist WHERE channel_id=? ORDER BY created_at DESC LIMIT 500",(channel_key,)).fetchall()
+        known = db.execute("""
+            SELECT r.identifier_hash,r.identifier_type,substr(r.identifier_hash,1,12) AS fingerprint,
+                   COUNT(DISTINCT c.user_id) AS account_count
             FROM device_identifier_registry r
-            LEFT JOIN device_identifier_accounts a ON a.identifier_hash=r.identifier_hash
-            GROUP BY r.identifier_hash,r.identifier_type,r.last_seen
-            ORDER BY r.last_seen DESC LIMIT 500
-        """).fetchall()
-        return web.json_response({"ok":True,"users":users,"identifiers":identifiers,"known_identifiers":known_identifiers,"usernames":usernames})
+            JOIN giveaway_device_claims c ON c.identifier_hash=r.identifier_hash
+            JOIN giveaways g ON g.id=c.giveaway_id
+            WHERE g.channel_id=? GROUP BY r.identifier_hash,r.identifier_type
+            ORDER BY MAX(r.last_seen) DESC LIMIT 500
+        """,(channel_key,)).fetchall()
+        return web.json_response({"ok":True,"channel_id":channel_key,"channel_title":title,
+                                  "users":users,"usernames":usernames,"identifiers":identifiers,"known_identifiers":known})
     data = await request.json()
+    channel_key, title = await verify_channel_block_admin(request, data.get("channel_id"))
     action = str(data.get("action") or "")
     reason = str(data.get("reason") or "").strip()[:300]
-    if action == "add_user":
+    stamp = now_ts()
+    if action in ("add_user","remove_user"):
         try: target = int(data.get("user_id"))
         except (TypeError,ValueError): raise web.HTTPBadRequest(text="Некорректный Telegram ID")
-        if target <= 0 or target == OWNER_ID: raise web.HTTPBadRequest(text="Этот Telegram ID нельзя добавить в блок-лист")
-        if len(reason) < 3: raise web.HTTPBadRequest(text="Укажите причину (минимум 3 символа)")
-        db.execute("""INSERT INTO anti_twin_global_blacklist(user_id,reason,created_by,created_at,active)
-                      VALUES(?,?,?,?,1) ON CONFLICT(user_id) DO UPDATE SET reason=excluded.reason,
-                      created_by=excluded.created_by,created_at=excluded.created_at,active=1""",
-                   (target,reason,OWNER_ID,now_ts()))
-        db.commit()
-        log.info("Global anti-twin blacklist updated: user_id=%s by owner",target)
-        return web.json_response({"ok":True,"message":"Аккаунт добавлен в глобальный блок-лист"})
-    if action == "remove_user":
-        try: target = int(data.get("user_id"))
-        except (TypeError,ValueError): raise web.HTTPBadRequest(text="Некорректный Telegram ID")
-        db.execute("UPDATE anti_twin_global_blacklist SET active=0 WHERE user_id=?",(target,))
-        db.commit()
-        return web.json_response({"ok":True,"message":"Глобальная блокировка аккаунта снята"})
-    if action == "add_username":
-        username = str(data.get("username") or "").strip().lstrip("@").lower()
-        if not re.fullmatch(r"[a-z0-9_]{5,32}", username):
-            raise web.HTTPBadRequest(text="Некорректный username. Укажите от 5 до 32 символов: латиница, цифры или _")
-        if len(reason) < 3:
-            raise web.HTTPBadRequest(text="Укажите причину (минимум 3 символа)")
-        db.execute("""INSERT INTO anti_twin_global_username_blacklist(username,reason,created_by,created_at,active)
-                      VALUES(?,?,?,?,1) ON CONFLICT(username) DO UPDATE SET reason=excluded.reason,
-                      created_by=excluded.created_by,created_at=excluded.created_at,active=1""",
-                   (username,reason,OWNER_ID,now_ts()))
-        db.commit()
-        return web.json_response({"ok":True,"message":"Username добавлен в глобальный блок-лист"})
-    if action == "remove_username":
-        username = str(data.get("username") or "").strip().lstrip("@").lower()
-        db.execute("UPDATE anti_twin_global_username_blacklist SET active=0 WHERE username=?",(username,))
-        db.commit()
-        return web.json_response({"ok":True,"message":"Блокировка username снята"})
-    if action == "add_identifier":
-        kind = str(data.get("identifier_type") or "")
-        raw = str(data.get("identifier") or "").strip().lower()
-        if kind not in ("device_uuid","installation_id"): raise web.HTTPBadRequest(text="Неизвестный тип идентификатора")
-        if len(reason) < 3: raise web.HTTPBadRequest(text="Укажите причину (минимум 3 символа)")
-        try:
-            import uuid
-            raw = str(uuid.UUID(raw))
-        except (ValueError,AttributeError): raise web.HTTPBadRequest(text="Некорректный UUID")
-        digest = _anti_twin_identifier_hash(raw)
-        db.execute("""INSERT INTO anti_twin_global_identifier_blacklist(identifier_hash,identifier_type,reason,created_by,created_at,active)
-                      VALUES(?,?,?,?,?,1) ON CONFLICT(identifier_hash) DO UPDATE SET reason=excluded.reason,
-                      created_by=excluded.created_by,created_at=excluded.created_at,active=1""",
-                   (digest,kind,reason,OWNER_ID,now_ts()))
-        db.commit()
-        return web.json_response({"ok":True,"message":"Идентификатор добавлен в глобальный блок-лист"})
-    if action == "add_registered_identifier":
-        kind = str(data.get("identifier_type") or "")
-        digest = str(data.get("identifier_hash") or "").strip().lower()
-        if kind not in ("device_uuid","installation_id"):
-            raise web.HTTPBadRequest(text="Неизвестный тип идентификатора")
-        if len(reason) < 3:
-            raise web.HTTPBadRequest(text="Укажите причину (минимум 3 символа)")
-        registered = db.execute(
-            "SELECT identifier_type FROM device_identifier_registry WHERE identifier_hash=?",
-            (digest,)
-        ).fetchone()
-        if not registered or registered["identifier_type"] != kind:
-            raise web.HTTPBadRequest(text="Идентификатор не найден в реестре устройств")
-        db.execute("""INSERT INTO anti_twin_global_identifier_blacklist(identifier_hash,identifier_type,reason,created_by,created_at,active)
-                      VALUES(?,?,?,?,?,1) ON CONFLICT(identifier_hash) DO UPDATE SET identifier_type=excluded.identifier_type,
-                      reason=excluded.reason,created_by=excluded.created_by,created_at=excluded.created_at,active=1""",
-                   (digest,kind,reason,OWNER_ID,now_ts()))
-        db.commit()
-        return web.json_response({"ok":True,"message":"Идентификатор добавлен в глобальный блок-лист"})
-    if action == "remove_identifier":
-        digest = str(data.get("identifier_hash") or "")
-        db.execute("UPDATE anti_twin_global_identifier_blacklist SET active=0 WHERE identifier_hash=?",(digest,))
-        db.commit()
-        return web.json_response({"ok":True,"message":"Блокировка идентификатора снята"})
-    raise web.HTTPBadRequest(text="Неизвестная операция")
+        if target <= 0 or target == uid: raise web.HTTPBadRequest(text="Некорректный Telegram ID")
+        if action == "add_user":
+            if len(reason)<3: raise web.HTTPBadRequest(text="Укажите причину (минимум 3 символа)")
+            db.execute("""INSERT INTO anti_twin_channel_user_blacklist(channel_id,user_id,reason,created_by,created_at,active)
+                VALUES(?,?,?,?,?,1) ON CONFLICT(channel_id,user_id) DO UPDATE SET reason=excluded.reason,
+                created_by=excluded.created_by,created_at=excluded.created_at,active=1""",(channel_key,target,reason,uid,stamp))
+            msg="Участник заблокирован в этом канале"
+        else:
+            db.execute("UPDATE anti_twin_channel_user_blacklist SET active=0 WHERE channel_id=? AND user_id=?",(channel_key,target))
+            msg="Блокировка участника в этом канале снята"
+    elif action in ("add_username","remove_username"):
+        username=str(data.get("username") or "").strip().lstrip("@").lower()
+        if not re.fullmatch(r"[a-z0-9_]{5,32}",username): raise web.HTTPBadRequest(text="Некорректный username")
+        if action=="add_username":
+            if len(reason)<3: raise web.HTTPBadRequest(text="Укажите причину (минимум 3 символа)")
+            db.execute("""INSERT INTO anti_twin_channel_username_blacklist(channel_id,username,reason,created_by,created_at,active)
+                VALUES(?,?,?,?,?,1) ON CONFLICT(channel_id,username) DO UPDATE SET reason=excluded.reason,
+                created_by=excluded.created_by,created_at=excluded.created_at,active=1""",(channel_key,username,reason,uid,stamp))
+            msg="Username заблокирован в этом канале"
+        else:
+            db.execute("UPDATE anti_twin_channel_username_blacklist SET active=0 WHERE channel_id=? AND username=?",(channel_key,username))
+            msg="Блокировка username снята"
+    elif action in ("add_registered_identifier","remove_identifier"):
+        digest=str(data.get("identifier_hash") or "").strip().lower()
+        if action=="add_registered_identifier":
+            kind=str(data.get("identifier_type") or "")
+            if kind not in ("device_uuid","installation_id"): raise web.HTTPBadRequest(text="Неизвестный тип идентификатора")
+            if len(reason)<3: raise web.HTTPBadRequest(text="Укажите причину (минимум 3 символа)")
+            registered=db.execute("""SELECT 1 FROM giveaway_device_claims c JOIN giveaways g ON g.id=c.giveaway_id
+                WHERE c.identifier_hash=? AND g.channel_id=? LIMIT 1""",(digest,channel_key)).fetchone()
+            if not registered: raise web.HTTPBadRequest(text="Этот идентификатор не встречался в конкурсах выбранного канала")
+            db.execute("""INSERT INTO anti_twin_channel_identifier_blacklist(channel_id,identifier_hash,identifier_type,reason,created_by,created_at,active)
+                VALUES(?,?,?,?,?,?,1) ON CONFLICT(channel_id,identifier_hash) DO UPDATE SET identifier_type=excluded.identifier_type,
+                reason=excluded.reason,created_by=excluded.created_by,created_at=excluded.created_at,active=1""",(channel_key,digest,kind,reason,uid,stamp))
+            msg="Идентификатор заблокирован в этом канале"
+        else:
+            db.execute("UPDATE anti_twin_channel_identifier_blacklist SET active=0 WHERE channel_id=? AND identifier_hash=?",(channel_key,digest))
+            msg="Блокировка идентификатора снята"
+    else:
+        raise web.HTTPBadRequest(text="Неизвестная операция")
+    db.commit()
+    log.info("Channel anti-twin blacklist updated: channel=%s actor=%s action=%s",channel_key,uid,action)
+    return web.json_response({"ok":True,"message":msg,"channel_id":channel_key})
+
+
+def channel_blacklist_match(channel_id: str, user_id: int, device_id: str | None,
+                            installation_id: str | None, username: str | None = None):
+    row=db.execute("SELECT reason FROM anti_twin_channel_user_blacklist WHERE channel_id=? AND user_id=? AND active=1",(channel_id,user_id)).fetchone()
+    if row:return {"type":"account","reason":row["reason"]}
+    normalized=str(username or "").strip().lstrip("@").lower()
+    if normalized:
+        row=db.execute("SELECT reason FROM anti_twin_channel_username_blacklist WHERE channel_id=? AND username=? AND active=1",(channel_id,normalized)).fetchone()
+        if row:return {"type":"username","reason":row["reason"]}
+    for kind,raw in (("device_uuid",device_id),("installation_id",installation_id)):
+        if raw:
+            digest=_anti_twin_identifier_hash(raw)
+            row=db.execute("SELECT reason FROM anti_twin_channel_identifier_blacklist WHERE channel_id=? AND identifier_hash=? AND active=1",(channel_id,digest)).fetchone()
+            if row:return {"type":kind,"reason":row["reason"]}
+    return None
 
 
 def global_blacklist_match(user_id: int, device_id: str | None, installation_id: str | None, username: str | None = None):
@@ -521,12 +551,14 @@ async def web_join(request):
     if not proof_ok:
         log_giveaway_event(gid,"anti_twin_proof_rejected",json.dumps({"user_id":user.id,"reason":proof_status},ensure_ascii=False))
         raise web.HTTPBadRequest(text="Не удалось подтвердить ключ установки. Обновите приложение и попробуйте снова.")
-    global_block = global_blacklist_match(user.id, device_id, installation_id, user_data.get("username"))
-    if global_block:
-        log_giveaway_event(gid, "anti_twin_global_blacklist_blocked", json.dumps({
-            "user_id": user.id, "match_type": global_block["type"]
+    bot = request.app["bot"]
+    channel_key, _channel_title = await resolve_channel_scope(bot, ga["channel_id"])
+    channel_block = channel_blacklist_match(channel_key, user.id, device_id, installation_id, user_data.get("username"))
+    if channel_block:
+        log_giveaway_event(gid, "anti_twin_channel_blacklist_blocked", json.dumps({
+            "user_id": user.id, "match_type": channel_block["type"], "channel_id": channel_key
         }, ensure_ascii=False))
-        raise web.HTTPForbidden(text="Участие недоступно: аккаунт или идентификатор установки находится в глобальном блок-листе.")
+        raise web.HTTPForbidden(text="Участие недоступно: вы заблокированы в канале проведения этого конкурса.")
     risk = anti_twin_risk_for_join(user.id, device_id, installation_id)
     if risk["score"] >= ANTI_TWIN_HIGH_RISK_THRESHOLD:
         passkey_count = int(db.execute("SELECT COUNT(*) AS n FROM anti_twin_passkeys WHERE user_id=? AND created_at<=?",
@@ -560,7 +592,6 @@ async def web_join(request):
         log_giveaway_event(gid, "anti_twin_rate_limited", json.dumps({"user_id": user.id}, ensure_ascii=False))
         raise web.HTTPTooManyRequests(text="Слишком много попыток регистрации. Подождите 10 минут и попробуйте снова.")
 
-    bot = request.app["bot"]
     await process_join_user(
         bot, gid, user, capture_reply, ip_address=ip_address,
         device_id=device_id, installation_id=installation_id,
@@ -594,7 +625,7 @@ async def web_giveaway_participants(request):
     await web_owned_giveaway(request, gid)
     rows = db.execute(
         """SELECT p.user_id,p.name,p.joined_at,p.is_winner,
-                  EXISTS(SELECT 1 FROM anti_twin_global_blacklist b WHERE b.user_id=p.user_id AND b.active=1) AS is_globally_blocked
+                  EXISTS(SELECT 1 FROM anti_twin_channel_user_blacklist b JOIN giveaways g ON g.id=p.giveaway_id WHERE b.channel_id=g.channel_id AND b.user_id=p.user_id AND b.active=1) AS is_channel_blocked
            FROM participants p WHERE p.giveaway_id=?
            ORDER BY joined_at,user_id""",
         (gid,)
@@ -1222,7 +1253,7 @@ async def start_webapp(bot):
     app.router.add_post("/api/security/passkey/register/verify", web_passkey_register_verify)
     app.router.add_post("/api/security/passkey/auth/options", web_passkey_auth_options)
     app.router.add_post("/api/security/passkey/auth/verify", web_passkey_auth_verify)
-    app.router.add_route("*", "/api/anti-twin/global-blacklist", web_global_blacklist)
+    app.router.add_route("*", "/api/anti-twin/channel-blacklist", web_channel_blacklist)
     app.router.add_post("/api/join", web_join)
     app.router.add_get("/api/giveaways", web_giveaways)
     app.router.add_get("/api/giveaways/{gid}/participants", web_giveaway_participants)
@@ -1461,6 +1492,23 @@ CREATE TABLE IF NOT EXISTS anti_twin_global_username_blacklist (
  username TEXT PRIMARY KEY, reason TEXT NOT NULL, created_by INTEGER NOT NULL,
  created_at INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1
 );
+CREATE TABLE IF NOT EXISTS anti_twin_channel_user_blacklist (
+ channel_id TEXT NOT NULL,user_id INTEGER NOT NULL,reason TEXT NOT NULL,created_by INTEGER NOT NULL,
+ created_at INTEGER NOT NULL,active INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(channel_id,user_id)
+);
+CREATE TABLE IF NOT EXISTS anti_twin_channel_username_blacklist (
+ channel_id TEXT NOT NULL,username TEXT NOT NULL,reason TEXT NOT NULL,created_by INTEGER NOT NULL,
+ created_at INTEGER NOT NULL,active INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(channel_id,username)
+);
+CREATE TABLE IF NOT EXISTS anti_twin_channel_identifier_blacklist (
+ channel_id TEXT NOT NULL,identifier_hash TEXT NOT NULL,identifier_type TEXT NOT NULL,reason TEXT NOT NULL,
+ created_by INTEGER NOT NULL,created_at INTEGER NOT NULL,active INTEGER NOT NULL DEFAULT 1,
+ PRIMARY KEY(channel_id,identifier_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_channel_user_blacklist ON anti_twin_channel_user_blacklist(channel_id,active);
+CREATE INDEX IF NOT EXISTS idx_channel_username_blacklist ON anti_twin_channel_username_blacklist(channel_id,active);
+CREATE INDEX IF NOT EXISTS idx_channel_identifier_blacklist ON anti_twin_channel_identifier_blacklist(channel_id,active);
+
 CREATE INDEX IF NOT EXISTS idx_global_blacklist_active ON anti_twin_global_blacklist(active,user_id);
 CREATE TABLE IF NOT EXISTS anti_twin_passkeys (
  credential_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, public_key TEXT NOT NULL,
