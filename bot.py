@@ -63,7 +63,7 @@ except Exception:
     TZ = ZoneInfo("Europe/Moscow")
 
 CHECK_SUBSCRIPTION = os.getenv("CHECK_SUBSCRIPTION", "true").lower() in ("1", "true", "yes")
-DB_PATH = os.getenv("DB_PATH", "giveaways.db").strip()
+DB_PATH_CONFIG = os.getenv("DB_PATH", "giveaways.db").strip()
 BOT_USERNAME = ""  # сохраняется автоматически при старте бота
 RESULTS_PHOTO = "https://i.ibb.co/9kHBkcD7/IMG-20261224-023759.jpg"
 OWNER_ID_RAW = os.getenv("OWNER_ID", "8032155670").strip()
@@ -1137,6 +1137,60 @@ async def start_webapp(bot):
     return runner
 
 # ───────────────────────── база данных ─────────────────────────
+def resolve_persistent_db_path(configured_path):
+    """Place SQLite on Bothost's persistent data volume and migrate legacy files safely."""
+    configured = (configured_path or "giveaways.db").strip()
+    if configured == ":memory:":
+        return configured
+
+    data_dir = Path(os.getenv("DATA_DIR", "/app/data")).expanduser()
+    data_dir.mkdir(parents=True, exist_ok=True)
+    configured_path = Path(configured).expanduser()
+
+    # Explicit paths already inside the persistent volume are respected.
+    try:
+        configured_path.resolve().relative_to(data_dir.resolve())
+        persistent_path = configured_path
+        legacy_candidates = []
+    except ValueError:
+        # Keep custom absolute paths outside /app as explicitly configured;
+        # the historical /app/<file> and relative defaults are migrated.
+        if configured_path.is_absolute() and configured_path.parent != Path("/app"):
+            return str(configured_path)
+        persistent_path = data_dir / configured_path.name
+        legacy_candidates = [
+            configured_path if configured_path.is_absolute() else Path.cwd() / configured_path,
+            Path("/app") / configured_path.name,
+        ]
+
+    persistent_path.parent.mkdir(parents=True, exist_ok=True)
+    if not persistent_path.exists():
+        for legacy_path in legacy_candidates:
+            try:
+                if legacy_path.resolve() == persistent_path.resolve() or not legacy_path.is_file():
+                    continue
+                source = sqlite3.connect(str(legacy_path))
+                destination = sqlite3.connect(str(persistent_path))
+                try:
+                    source.backup(destination)
+                    destination.commit()
+                finally:
+                    destination.close()
+                    source.close()
+                log.warning("Migrated SQLite database from %s to persistent path %s",
+                            legacy_path, persistent_path)
+                break
+            except Exception:
+                log.exception("Could not migrate legacy SQLite database from %s", legacy_path)
+                if persistent_path.exists():
+                    persistent_path.unlink()
+                raise
+
+    log.info("SQLite database path: %s", persistent_path.resolve())
+    return str(persistent_path.resolve())
+
+
+DB_PATH = resolve_persistent_db_path(DB_PATH_CONFIG)
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
 def dict_factory(cursor, row):
     return {col[0]: row[idx] for idx, col in enumerate(cursor.description)}
