@@ -432,3 +432,12 @@ body.theme-newyear .theme-toggle-state{background:#315c7b;color:#effaff}
 .status.cancelled{
  border-color:#713f49!important;background:#3a2029!important;color:#ffabb5!important;
 }
+
+
+/* Contest cards use the organizer's uploaded artwork instead of decorative labels. */
+.giveaway-cover:before,
+.giveaway-cover:after,
+body.theme-newyear .giveaway-cover:before{content:none!important;display:none!important}
+.giveaway-cover.has-image{background:#0b1018}
+.giveaway-cover-image{z-index:0;opacity:1;object-fit:cover;object-position:center}
+.giveaway-cover.has-image:after{display:none!important}
