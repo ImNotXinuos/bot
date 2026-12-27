@@ -79,6 +79,57 @@ class AntiTwinSecurityTests(unittest.IsolatedAsyncioTestCase):
             (False, "missing_proof"),
         )
 
+    def test_installation_proof_is_bound_to_account_giveaway_and_ids(self):
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+
+        private = ec.generate_private_key(ec.SECP256R1())
+        numbers = private.public_key().public_numbers()
+        jwk = {
+            "kty": "EC", "crv": "P-256",
+            "x": b64u(numbers.x.to_bytes(32, "big")),
+            "y": b64u(numbers.y.to_bytes(32, "big")),
+        }
+        gid, uid = 42, 9001
+        device_id, installation_id = "device-test", "install-test"
+        signed_at, nonce = bot.now_ts(), secrets.token_hex(24)
+        message = "|".join([str(gid), str(uid), device_id, installation_id,
+                            str(signed_at), nonce]).encode()
+        der = private.sign(message, ec.ECDSA(hashes.SHA256()))
+        r, sig_s = decode_dss_signature(der)
+        proof = {
+            "public_key": jwk,
+            "signature": b64u(r.to_bytes(32, "big") + sig_s.to_bytes(32, "big")),
+            "signed_at": signed_at,
+            "nonce": nonce,
+        }
+
+        self.assertEqual(
+            bot.verify_installation_proof(gid, uid, device_id, installation_id, proof)[0],
+            True,
+        )
+        self.assertEqual(
+            bot.verify_installation_proof(gid + 1, uid, device_id, installation_id, proof),
+            (False, "invalid_signature"),
+        )
+        self.assertEqual(
+            bot.verify_installation_proof(gid, uid + 1, device_id, installation_id, proof),
+            (False, "invalid_signature"),
+        )
+        self.assertEqual(
+            bot.verify_installation_proof(gid, uid, device_id, "different-install", proof),
+            (False, "invalid_signature"),
+        )
+
+    def test_ip_is_only_rate_limit_fallback_without_client_ids(self):
+        gid = 987654
+        self.assertTrue(bot.allow_registration_attempt(gid, None, None, "203.0.113.10", limit=1))
+        self.assertFalse(bot.allow_registration_attempt(gid, None, None, "203.0.113.10", limit=1))
+        # Наличие клиентского ID означает, что IP не используется как общий лимитер.
+        self.assertTrue(bot.allow_registration_attempt(gid, "device-a", None, "203.0.113.10", limit=1))
+        self.assertTrue(bot.allow_registration_attempt(gid, "device-b", None, "203.0.113.10", limit=1))
+
     async def test_passkey_auth_challenge_cannot_be_replayed(self):
         uid = 777
         credential_id = "credential-test"
