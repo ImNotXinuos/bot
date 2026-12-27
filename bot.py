@@ -3158,13 +3158,11 @@ HELP = """
 <b>Также работают старые английские названия:</b> /help, /new, /list, /finish, /reroll, /cancel"""
 
 
-@router.message(Command("help", "pomosh", "помощь"))
 async def help_cmd(m: Message, state: FSMContext):
     await state.clear()
     await m.answer(HELP)
 
 
-@router.message(Command("emojiid", "customemoji", "эмодзиid"))
 async def cmd_custom_emoji_id(m: Message):
     """Показывает ID кастомных эмодзи из сообщения или ответа на него."""
     source = m.reply_to_message or m
@@ -3188,54 +3186,42 @@ async def cmd_custom_emoji_id(m: Message):
 
 
 @router.message(CommandStart())
-async def start(m: Message, bot: Bot, state: FSMContext):
-    text = m.text or ""
-    parts = text.split(maxsplit=1)
+async def start(m: Message, state: FSMContext):
+    """Единственная команда личного чата: открыть Mini App."""
+    await state.clear()
+    app_url = WEBAPP_URL
+    parts = (m.text or "").split(maxsplit=1)
     if len(parts) > 1 and parts[1].startswith("join_"):
         try:
-            payload = parts[1].split("_")
-            gid = int(payload[1])
+            gid = int(parts[1].split("_", 1)[1])
             ga = get_ga(gid)
-            if not ga or ga.get("status") != "active":
-                return await m.answer("⛔ Этот конкурс уже завершён или недоступен.")
-            if WEBAPP_URL:
-                from aiogram.types import WebAppInfo
-                join_url = WEBAPP_URL + ("&" if "?" in WEBAPP_URL else "?") + f"join={gid}"
-                join_kb = InlineKeyboardMarkup(inline_keyboard=[[
-                    InlineKeyboardButton(text="📱 Открыть участие", web_app=WebAppInfo(url=join_url))
-                ]])
-                return await m.answer("Для регистрации в конкурсе откройте защищённую форму участия:", reply_markup=join_kb)
-            async def reply(msg: str, kb_markup):
-                await m.answer(msg, reply_markup=kb_markup)
-            return await process_join_user(bot, gid, m.from_user, reply)
-        except Exception as e:
-            log.warning("Ошибка обработки участия по ссылке: %s", e)
-    await state.clear()
-    start_kb = None
-    if WEBAPP_URL:
-        from aiogram.types import WebAppInfo
-        start_kb = InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(
-                text="📱 Перейти в приложение",
-                web_app=WebAppInfo(url=WEBAPP_URL)
-            )
-        ]])
-    await m.answer(HELP, reply_markup=start_kb)
+            # Ссылки участия из постов конкурса должны по-прежнему открывать
+            # Mini App сразу на форме конкретного активного конкурса.
+            if ga and ga.get("status") == "active":
+                app_url += ("&" if "?" in app_url else "?") + f"join={gid}"
+        except (TypeError, ValueError, IndexError):
+            pass
+
+    if not app_url:
+        return await m.answer("Приложение временно недоступно. Попробуйте позже.")
+
+    from aiogram.types import WebAppInfo
+    app_kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="📱 Открыть приложение", web_app=WebAppInfo(url=app_url))
+    ]])
+    await m.answer("Нажмите кнопку, чтобы открыть приложение.", reply_markup=app_kb)
 
 
-@router.message(Command("myid", "moiid", "мойid", "мой_ид"))
 async def cmd_myid(m: Message):
     uid = m.from_user.id
     await m.answer(f"🆔 Ваш Telegram ID: <code>{uid}</code>\n\nСкопируйте его и укажите в настройках переменных окружения BotHost <code>OWNER_ID</code>, чтобы картинка в итогах была только в ваших розыгрышах.")
 
 
-@router.message(Command("stop", "стоп", "остановить"))
 async def stop(m: Message, state: FSMContext):
     await state.clear()
     await m.answer("Создание розыгрыша отменено.")
 
 
-@router.message(Command("new", "sozdat", "создать"))
 async def new(m: Message, state: FSMContext):
     await state.clear()
     await state.set_state(New.channel)
@@ -3245,7 +3231,6 @@ async def new(m: Message, state: FSMContext):
                    "<i>⚠️ Бот должен быть предварительно добавлен в этот канал администратором с правом публикации!</i>")
 
 
-@router.message(Command("list", "spisok", "список"))
 async def list_ga(m: Message, state: FSMContext):
     await state.clear()
     uid = m.from_user.id
@@ -3267,7 +3252,6 @@ async def list_ga(m: Message, state: FSMContext):
     await m.answer("\n".join(lines))
 
 
-@router.message(Command("finish", "itogi", "итоги"))
 async def finish_cmd(m: Message, bot: Bot, state: FSMContext):
     await state.clear()
     uid = m.from_user.id
@@ -3291,7 +3275,6 @@ async def finish_cmd(m: Message, bot: Bot, state: FSMContext):
         await m.answer(f"⚠️ Победители конкурса #{gid} выбраны, но публикация итогов не удалась. Проверьте права бота в канале; в веб-панели появится кнопка повторной публикации.")
 
 
-@router.message(Command("reroll", "povtor", "повтор"))
 async def reroll_cmd(m: Message, bot: Bot, state: FSMContext):
     await state.clear()
     uid = m.from_user.id
@@ -3312,7 +3295,6 @@ async def reroll_cmd(m: Message, bot: Bot, state: FSMContext):
     await m.answer(("✅ " if ok else "⚠️ ") + html.escape(message))
 
 
-@router.message(Command("cancel", "otmena", "отмена"))
 async def cancel_cmd(m: Message, bot: Bot, state: FSMContext):
     await state.clear()
     uid = m.from_user.id
@@ -3359,13 +3341,11 @@ async def remember_channel_bot_membership(event: ChatMemberUpdated, bot: Bot):
         log.warning("Could not save channel membership update: %s", type(exc).__name__)
 
 
-@router.message(New.channel, F.forward_from_chat)
 async def set_channel_forward(m: Message, state: FSMContext, bot: Bot):
     chat = m.forward_from_chat
     await check_and_save_channel(m, state, bot, str(chat.id), chat.title or str(chat.id))
 
 
-@router.message(New.channel, F.text)
 async def set_channel_text(m: Message, state: FSMContext, bot: Bot):
     raw = m.text.strip()
     if "/" in raw and not raw.startswith("@") and not raw.startswith("-"):
@@ -3416,7 +3396,6 @@ async def check_and_save_channel(m: Message, state: FSMContext, bot: Bot, channe
     )
 
 
-@router.callback_query(New.extra_channels, F.data == "extra:none")
 async def extra_channels_skip(cb: CallbackQuery, state: FSMContext):
     await state.update_data(extra_channels="")
     await cb.answer("Без доп. каналов")
@@ -3430,7 +3409,6 @@ async def extra_channels_skip(cb: CallbackQuery, state: FSMContext):
     )
 
 
-@router.message(New.extra_channels, F.text)
 async def extra_channels_input(m: Message, state: FSMContext, bot: Bot):
     raw_channels = m.text.replace(",", " ").split()
     valid_channels = []
@@ -3487,7 +3465,6 @@ async def extra_channels_input(m: Message, state: FSMContext, bot: Bot):
         )
     )
 
-@router.callback_query(New.kind, F.data.startswith("k:"))
 async def set_kind(cb: CallbackQuery, state: FSMContext):
     await state.update_data(kind=cb.data[2:])
     await state.set_state(New.photo)
@@ -3496,13 +3473,11 @@ async def set_kind(cb: CallbackQuery, state: FSMContext):
     await cb.answer()
 
 
-@router.message(New.photo, F.photo)
 async def set_photo(m: Message, state: FSMContext):
     await state.update_data(photo=m.photo[-1].file_id)
     await ask_text(m, state)
 
 
-@router.callback_query(New.photo, F.data == "nophoto")
 async def no_photo(cb: CallbackQuery, state: FSMContext):
     await state.update_data(photo=None)
     await cb.answer()
@@ -3515,7 +3490,6 @@ async def ask_text(m: Message, state: FSMContext):
                    "Можно использовать жирный/курсив и эмодзи.")
 
 
-@router.message(New.text, F.text)
 async def set_text(m: Message, state: FSMContext):
     await state.update_data(text=m.html_text)
     await state.set_state(New.button)
@@ -3523,13 +3497,11 @@ async def set_text(m: Message, state: FSMContext):
                    reply_markup=kb([("🎁 Участвовать", "btn:default")]))
 
 
-@router.callback_query(New.button, F.data == "btn:default")
 async def btn_default(cb: CallbackQuery, state: FSMContext):
     await cb.answer()
     await set_button_value(cb.message, state, "🎁 Участвовать")
 
 
-@router.message(New.button, F.text)
 async def set_button(m: Message, state: FSMContext):
     await set_button_value(m, state, m.text[:40])
 
@@ -3543,7 +3515,6 @@ async def set_button_value(m: Message, state: FSMContext, value: str):
     await m.answer("🏆 Сколько победителей? Напишите число.")
 
 
-@router.message(New.winners, F.text)
 async def set_winners(m: Message, state: FSMContext):
     if not m.text.isdigit() or not 1 <= int(m.text) <= 100:
         return await m.answer("Нужно число от 1 до 100.")
@@ -3599,7 +3570,6 @@ async def ask_sub_target_step(m: Message, state: FSMContext):
     )
 
 
-@router.callback_query(New.sub_targets, F.data == "subtarget:skip")
 async def sub_target_skip(cb: CallbackQuery, state: FSMContext):
     await cb.answer()
     d = await state.get_data()
@@ -3607,7 +3577,6 @@ async def sub_target_skip(cb: CallbackQuery, state: FSMContext):
     await ask_sub_target_step(cb.message, state)
 
 
-@router.callback_query(New.sub_targets, F.data == "subtarget:skip_all")
 async def sub_target_skip_all(cb: CallbackQuery, state: FSMContext):
     await cb.answer()
     d = await state.get_data()
@@ -3616,7 +3585,6 @@ async def sub_target_skip_all(cb: CallbackQuery, state: FSMContext):
     await ask_max_participants(cb.message, state)
 
 
-@router.message(New.sub_targets, F.text)
 async def sub_target_input(m: Message, state: FSMContext):
     text = m.text.strip()
     if not text.isdigit() or int(text) <= 0:
@@ -3643,14 +3611,12 @@ async def ask_max_participants(m: Message, state: FSMContext):
                    reply_markup=kb([("⏰ Только по времени (любое кол-во участников)", "limit:none")]))
 
 
-@router.callback_query(New.max_participants, F.data == "limit:none")
 async def no_limit(cb: CallbackQuery, state: FSMContext):
     await state.update_data(max_participants=None)
     await cb.answer()
     await ask_end_at(cb.message, state)
 
 
-@router.message(New.max_participants, F.text)
 async def set_max_participants(m: Message, state: FSMContext):
     text = m.text.strip()
     direct_ts = parse_dt(text)
@@ -3682,7 +3648,6 @@ async def ask_end_at(m: Message, state: FSMContext):
                    "Формат: <code>25.12.2026 18:00</code>")
 
 
-@router.message(New.end_at, F.text)
 async def set_end(m: Message, state: FSMContext):
     ts = parse_dt(m.text)
     if ts is None:
@@ -3703,14 +3668,12 @@ async def ask_post_at(m: Message, state: FSMContext):
                    "например <code>20.12.2026 12:00</code>", reply_markup=kb([("🚀 Сейчас", "post:now")]))
 
 
-@router.callback_query(New.post_at, F.data == "post:now")
 async def post_now(cb: CallbackQuery, state: FSMContext):
     await cb.answer()
     await state.update_data(post_at=now_ts())
     await show_preview(cb.message, state)
 
 
-@router.message(New.post_at, F.text)
 async def set_post_at(m: Message, state: FSMContext):
     ts = parse_dt(m.text)
     if ts is None:
@@ -3771,14 +3734,12 @@ async def show_preview(m: Message, state: FSMContext):
         await m.answer(cap, reply_markup=markup)
 
 
-@router.callback_query(New.confirm, F.data == "no")
 async def confirm_no(cb: CallbackQuery, state: FSMContext):
     await state.clear()
     await cb.answer("Отменено")
     await cb.message.answer("Розыгрыш не создан.")
 
 
-@router.callback_query(New.confirm, F.data == "ok")
 async def confirm_ok(cb: CallbackQuery, state: FSMContext, bot: Bot):
     # Сразу подтверждаем нажатие, чтобы Telegram не показывал вечную загрузку кнопки.
     await cb.answer("Запускаю публикацию…")
@@ -3852,15 +3813,8 @@ async def main():
             await bot.set_chat_menu_button(menu_button=MenuButtonDefault())
             log.warning("WEBAPP_URL не задан — кнопка Mini App отключена.")
 
-        await bot.set_my_commands([
-            BotCommand(command="pomosh", description="Показать справку"),
-            BotCommand(command="sozdat", description="Создать розыгрыш"),
-            BotCommand(command="spisok", description="Мои активные розыгрыши"),
-            BotCommand(command="itogi", description="Досрочно подвести итоги"),
-            BotCommand(command="povtor", description="Повторно выбрать победителей"),
-            BotCommand(command="otmena", description="Отменить розыгрыш"),
-            BotCommand(command="stop", description="Остановить создание розыгрыша"),
-        ])
+        # В личном чате управление доступно только через Mini App.
+        await bot.delete_my_commands()
         dp = Dispatcher()
         dp.include_router(router)
         scheduler_task = asyncio.create_task(scheduler(bot))
