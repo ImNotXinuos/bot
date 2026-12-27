@@ -136,12 +136,24 @@ async def web_join(request):
         raise web.HTTPBadRequest(text="Некорректный номер конкурса")
 
     raw_device = str(data.get("device_id") or "").strip().lower()
-    device_id = None
-    if raw_device:
-        try:
-            device_id = str(uuid.UUID(raw_device))
-        except (ValueError, AttributeError):
-            raise web.HTTPBadRequest(text="Некорректный идентификатор устройства")
+    raw_installation = str(data.get("installation_id") or "").strip().lower()
+    device_id = installation_id = None
+    for raw_value, field_name in ((raw_device, "идентификатор устройства"), (raw_installation, "идентификатор установки")):
+        if raw_value:
+            try:
+                normalized = str(uuid.UUID(raw_value))
+            except (ValueError, AttributeError):
+                raise web.HTTPBadRequest(text=f"Некорректный {field_name}")
+            if field_name == "идентификатор устройства":
+                device_id = normalized
+            else:
+                installation_id = normalized
+    raw_metadata = data.get("device_metadata") if isinstance(data.get("device_metadata"), dict) else {}
+    device_metadata = {
+        key: str(raw_metadata.get(key, ""))[:160]
+        for key in ("user_agent", "platform", "language")
+        if raw_metadata.get(key)
+    }
 
     ga = get_ga(gid)
     if not ga or ga.get("status") != "active":
@@ -160,7 +172,11 @@ async def web_join(request):
         captured["message"] = str(message)
 
     bot = request.app["bot"]
-    await process_join_user(bot, gid, user, capture_reply, ip_address=ip_address, device_id=device_id)
+    await process_join_user(
+        bot, gid, user, capture_reply, ip_address=ip_address,
+        device_id=device_id, installation_id=installation_id,
+        device_metadata=device_metadata
+    )
     log_giveaway_event(gid, "web_join_attempt", json.dumps({
         "user_id": user.id,
         "device_id_present": bool(device_id),
@@ -871,6 +887,33 @@ CREATE TABLE IF NOT EXISTS participant_withdrawals (
  device_id TEXT DEFAULT '', ip_address TEXT DEFAULT '', withdrawn_at INTEGER NOT NULL,
  PRIMARY KEY(giveaway_id,user_id)
 );
+CREATE TABLE IF NOT EXISTS giveaway_device_claims (
+ giveaway_id INTEGER NOT NULL,
+ identifier_hash TEXT NOT NULL,
+ identifier_type TEXT NOT NULL,
+ user_id INTEGER NOT NULL,
+ claimed_at INTEGER NOT NULL,
+ PRIMARY KEY(giveaway_id, identifier_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_giveaway_device_claims_user
+ ON giveaway_device_claims(giveaway_id, user_id);
+CREATE TABLE IF NOT EXISTS device_identifier_registry (
+ identifier_hash TEXT PRIMARY KEY,
+ identifier_type TEXT NOT NULL,
+ first_seen INTEGER NOT NULL,
+ last_seen INTEGER NOT NULL,
+ metadata_json TEXT DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS device_identifier_accounts (
+ identifier_hash TEXT NOT NULL,
+ user_id INTEGER NOT NULL,
+ first_seen INTEGER NOT NULL,
+ last_seen INTEGER NOT NULL,
+ last_giveaway_id INTEGER,
+ PRIMARY KEY(identifier_hash, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_device_identifier_accounts_user
+ ON device_identifier_accounts(user_id);
 CREATE TABLE IF NOT EXISTS giveaway_uploads (
  id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL,
  image_data BLOB NOT NULL, filename TEXT NOT NULL, mime_type TEXT NOT NULL,
@@ -891,6 +934,72 @@ def now_ts() -> int:
 
 def fmt_ts(ts: int) -> str:
     return datetime.fromtimestamp(ts, TZ).strftime("%d.%m.%Y %H:%M")
+
+
+def _anti_twin_identifier_hash(value: str) -> str:
+    """HMAC-хеш идентификатора: исходные UUID не хранятся в глобальном реестре."""
+    return hmac.new(BOT_TOKEN.encode("utf-8"), value.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def claim_device_for_join(gid: int, user_id: int, device_id: str | None,
+                          installation_id: str | None, ip_address: str | None,
+                          metadata: dict | None = None):
+    """Вызывать внутри BEGIN IMMEDIATE; резервирует ID на весь конкурс и обновляет историю."""
+    identifiers = []
+    if device_id:
+        identifiers.append(("device_uuid", device_id))
+    if installation_id:
+        identifiers.append(("installation_id", installation_id))
+
+    for kind, value in identifiers:
+        digest = _anti_twin_identifier_hash(value)
+        conflict = db.execute(
+            "SELECT user_id FROM giveaway_device_claims WHERE giveaway_id=? AND identifier_hash=? AND user_id!=?",
+            (gid, digest, user_id)
+        ).fetchone()
+        if conflict:
+            return int(conflict["user_id"])
+        if kind == "device_uuid":
+            legacy = db.execute(
+                "SELECT user_id FROM participants WHERE giveaway_id=? AND device_id=? AND user_id!=? "
+                "UNION ALL SELECT user_id FROM participant_withdrawals WHERE giveaway_id=? AND device_id=? AND user_id!=? LIMIT 1",
+                (gid, value, user_id, gid, value, user_id)
+            ).fetchone()
+            if legacy:
+                return int(legacy["user_id"])
+
+    # IP используется только если оба устойчивых идентификатора недоступны.
+    if not identifiers and ip_address:
+        legacy_ip = db.execute(
+            "SELECT user_id FROM participants WHERE giveaway_id=? AND ip_address=? AND user_id!=? "
+            "UNION ALL SELECT user_id FROM participant_withdrawals WHERE giveaway_id=? AND ip_address=? AND user_id!=? LIMIT 1",
+            (gid, ip_address, user_id, gid, ip_address, user_id)
+        ).fetchone()
+        if legacy_ip:
+            return int(legacy_ip["user_id"])
+
+    stamp = now_ts()
+    metadata_json = json.dumps(metadata or {}, ensure_ascii=False, separators=(",", ":"))
+    for kind, value in identifiers:
+        digest = _anti_twin_identifier_hash(value)
+        db.execute(
+            "INSERT INTO giveaway_device_claims(giveaway_id,identifier_hash,identifier_type,user_id,claimed_at) VALUES(?,?,?,?,?)",
+            (gid, digest, kind, user_id, stamp)
+        )
+        db.execute(
+            """INSERT INTO device_identifier_registry(identifier_hash,identifier_type,first_seen,last_seen,metadata_json)
+               VALUES(?,?,?,?,?)
+               ON CONFLICT(identifier_hash) DO UPDATE SET last_seen=excluded.last_seen,
+                 metadata_json=CASE WHEN excluded.metadata_json='{}' THEN device_identifier_registry.metadata_json ELSE excluded.metadata_json END""",
+            (digest, kind, stamp, stamp, metadata_json)
+        )
+        db.execute(
+            """INSERT INTO device_identifier_accounts(identifier_hash,user_id,first_seen,last_seen,last_giveaway_id)
+               VALUES(?,?,?,?,?)
+               ON CONFLICT(identifier_hash,user_id) DO UPDATE SET last_seen=excluded.last_seen,last_giveaway_id=excluded.last_giveaway_id""",
+            (digest, user_id, stamp, stamp, gid)
+        )
+    return None
 
 
 
@@ -1821,7 +1930,9 @@ async def is_subscribed(bot: Bot, channel_id: str, user_id: int) -> bool:
         return True
 
 
-async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address: str | None = None, device_id: str | None = None):
+async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address: str | None = None,
+                            device_id: str | None = None, installation_id: str | None = None,
+                            device_metadata: dict | None = None):
     """Регистрация участника с защитой от мультиаккаунтов (по IP и по Device UUID)"""
     async def send_func(msg, kb=None, extra_data=None):
         import inspect
@@ -1908,31 +2019,29 @@ async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address:
     if existing_user:
         return await send_func("✅ <b>Вы уже участвуете в этом розыгрыше!</b>\n\nЖелаем удачи!", participant_keyboard(ga))
 
-    # Анти-мультиаккаунт: проверка по Device UUID (обходит VPN и смену сетей)
-    if device_id:
-        dup_dev = db.execute("SELECT user_id FROM participants WHERE giveaway_id=? AND device_id=? AND user_id!=? UNION ALL SELECT user_id FROM participant_withdrawals WHERE giveaway_id=? AND device_id=? AND user_id!=? LIMIT 1",
-                             (gid, device_id, user.id, gid, device_id, user.id)).fetchone()
-        if dup_dev:
-            log.warning("Блокировка мультиаккаунта по Device ID: user %s с device %s уже участвовал как user %s в розыгрыше #%s",
-                        user.id, device_id, dup_dev["user_id"], gid)
-            return await send_func("❌ <b>Использование других аккаунтов для увеличения шансов победы запрещено.</b>", back_kb)
-
-    # UUID — основной идентификатор. IP применяется только как резерв, если UUID отсутствует.
-    if not device_id and ip_address:
-        dup_ip = db.execute("SELECT user_id FROM participants WHERE giveaway_id=? AND ip_address=? AND user_id!=? UNION ALL SELECT user_id FROM participant_withdrawals WHERE giveaway_id=? AND ip_address=? AND user_id!=? LIMIT 1", (gid, ip_address, user.id, gid, ip_address, user.id)).fetchone()
-        if dup_ip:
-            log.warning("Резервная блокировка мультиаккаунта по IP: user %s уже участвовал как user %s в розыгрыше #%s", user.id, dup_ip["user_id"], gid)
-            return await send_func("❌ <b>Использование других аккаунтов для увеличения шансов победы запрещено.</b>", back_kb)
-
+    # UUID и Installation ID резервируются транзакционно вместе с участием.
     if ga["kind"] == "quick":
         async with quick_lock:
             ga = get_ga(gid)
             if ga["status"] != "active":
                 return await send_func("⛔ Розыгрыш уже завершён, победитель определён.", back_kb)
-            db.execute("INSERT OR IGNORE INTO participants (giveaway_id, user_id, name, joined_at, is_winner, ip_address, device_id) VALUES (?,?,?,?,1,?,?)",
-                       (gid, user.id, user.full_name, now_ts(), ip_address, device_id))
-            db.execute("UPDATE giveaways SET status='finished' WHERE id=?", (gid,))
-            db.commit()
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                if db.execute("SELECT 1 FROM participants WHERE giveaway_id=? AND user_id=?", (gid, user.id)).fetchone():
+                    db.rollback()
+                    return await send_func("✅ <b>Вы уже участвуете в этом розыгрыше!</b>", participant_keyboard(ga))
+                conflict_user = claim_device_for_join(gid, user.id, device_id, installation_id, ip_address, device_metadata)
+                if conflict_user:
+                    db.rollback()
+                    log.warning("Повторная регистрация с устройства: user=%s conflict=%s giveaway=%s", user.id, conflict_user, gid)
+                    return await send_func("❌ <b>С этого устройства в этом конкурсе уже зарегистрирован другой аккаунт.</b>", back_kb)
+                db.execute("INSERT INTO participants (giveaway_id, user_id, name, joined_at, is_winner, ip_address, device_id) VALUES (?,?,?,?,1,?,?)",
+                           (gid, user.id, user.full_name, now_ts(), ip_address, device_id))
+                db.execute("UPDATE giveaways SET status='finished' WHERE id=?", (gid,))
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
         await send_func("🎉 <b>Поздравляем! Вы нажали первым и ПОБЕДИЛИ!</b>\n\nНажмите кнопку ниже, чтобы связаться с организатором.", winner_contact_keyboard(ga))
         if not await publish_results_post(bot, gid):
             db.execute("UPDATE giveaways SET status='results_pending' WHERE id=?", (gid,))
@@ -1944,10 +2053,25 @@ async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address:
                 pass
         return
 
-    # обычный розыгрыш
-    cur = db.execute("INSERT OR IGNORE INTO participants (giveaway_id, user_id, name, joined_at, is_winner, ip_address, device_id) VALUES (?,?,?,?,0,?,?)",
-                     (gid, user.id, user.full_name, now_ts(), ip_address, device_id))
-    db.commit()
+    # Обычный розыгрыш: claim идентификаторов и запись участника — одна транзакция.
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        if db.execute("SELECT 1 FROM participants WHERE giveaway_id=? AND user_id=?", (gid, user.id)).fetchone():
+            db.rollback()
+            return await send_func("✅ <b>Вы уже участвуете в этом розыгрыше!</b>\n\nЖелаем удачи!", back_kb)
+        conflict_user = claim_device_for_join(gid, user.id, device_id, installation_id, ip_address, device_metadata)
+        if conflict_user:
+            db.rollback()
+            log.warning("Повторная регистрация с устройства: user=%s conflict=%s giveaway=%s", user.id, conflict_user, gid)
+            return await send_func("❌ <b>С этого устройства в этом конкурсе уже зарегистрирован другой аккаунт.</b>", back_kb)
+        cur = db.execute(
+            "INSERT INTO participants (giveaway_id, user_id, name, joined_at, is_winner, ip_address, device_id) VALUES (?,?,?,?,0,?,?)",
+            (gid, user.id, user.full_name, now_ts(), ip_address, device_id)
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     if cur.rowcount == 0:
         return await send_func("✅ <b>Вы уже участвуете в этом розыгрыше!</b>\n\nЖелаем удачи!", back_kb)
 
