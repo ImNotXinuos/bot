@@ -163,8 +163,7 @@ async def web_global_blacklist(request):
             import uuid
             raw = str(uuid.UUID(raw))
         except (ValueError,AttributeError): raise web.HTTPBadRequest(text="Некорректный UUID")
-        prefix = "uuid:" if kind == "device_uuid" else "installation:"
-        digest = _anti_twin_identifier_hash(prefix + raw)
+        digest = _anti_twin_identifier_hash(raw)
         db.execute("""INSERT INTO anti_twin_global_identifier_blacklist(identifier_hash,identifier_type,reason,created_by,created_at,active)
                       VALUES(?,?,?,?,?,1) ON CONFLICT(identifier_hash) DO UPDATE SET reason=excluded.reason,
                       created_by=excluded.created_by,created_at=excluded.created_at,active=1""",
@@ -182,9 +181,9 @@ async def web_global_blacklist(request):
 def global_blacklist_match(user_id: int, device_id: str | None, installation_id: str | None):
     row = db.execute("SELECT reason FROM anti_twin_global_blacklist WHERE user_id=? AND active=1",(user_id,)).fetchone()
     if row: return {"type":"account","reason":row["reason"]}
-    for kind, raw, prefix in (("device_uuid",device_id,"uuid:"),("installation_id",installation_id,"installation:")):
+    for kind, raw in (("device_uuid",device_id),("installation_id",installation_id)):
         if raw:
-            digest = _anti_twin_identifier_hash(prefix + raw)
+            digest = _anti_twin_identifier_hash(raw)
             row = db.execute("SELECT reason FROM anti_twin_global_identifier_blacklist WHERE identifier_hash=? AND active=1",(digest,)).fetchone()
             if row: return {"type":kind,"reason":row["reason"]}
     return None
