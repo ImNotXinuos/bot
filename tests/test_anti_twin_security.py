@@ -216,7 +216,7 @@ class AntiTwinSecurityTests(unittest.IsolatedAsyncioTestCase):
                 "SELECT COUNT(*) AS n FROM anti_twin_account_links WHERE giveaway_id=?", (gid,)
             ).fetchone()["n"], 2)
 
-    async def test_web_join_matches_device_metadata_with_ip(self):
+    async def test_web_join_blocks_all_accounts_from_same_ip(self):
         gid = 876543
         await self._create_active_giveaway(gid)
         phone_metadata = {
@@ -265,7 +265,7 @@ class AntiTwinSecurityTests(unittest.IsolatedAsyncioTestCase):
             ).fetchall()
             self.assertEqual([int(row["user_id"]) for row in rows], [700011, 700013])
             self.assertGreaterEqual(bot.db.execute(
-                "SELECT COUNT(*) AS n FROM anti_twin_account_links WHERE giveaway_id=? AND identifier_type='ip_device_match'",
+                "SELECT COUNT(*) AS n FROM anti_twin_account_links WHERE giveaway_id=? AND identifier_type='ip_match'",
                 (gid,)
             ).fetchone()["n"], 2)
 
