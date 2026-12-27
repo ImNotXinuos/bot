@@ -34,3 +34,5 @@ jobs:
           npx playwright install --with-deps chromium
       - name: IndexedDB installation key browser test
         run: node tests/test_installation_key_browser.cjs
+      - name: Giveaway dashboard browser test
+        run: node tests/test_dashboard_browser.cjs
