@@ -1295,6 +1295,16 @@ CREATE TABLE IF NOT EXISTS participant_withdrawals (
  device_id TEXT DEFAULT '', ip_address TEXT DEFAULT '', withdrawn_at INTEGER NOT NULL,
  PRIMARY KEY(giveaway_id,user_id)
 );
+CREATE TABLE IF NOT EXISTS giveaway_ip_device_claims (
+ giveaway_id INTEGER NOT NULL,
+ ip_hash TEXT NOT NULL,
+ metadata_hash TEXT NOT NULL,
+ user_id INTEGER NOT NULL,
+ claimed_at INTEGER NOT NULL,
+ PRIMARY KEY(giveaway_id, ip_hash, metadata_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_giveaway_ip_device_user
+ ON giveaway_ip_device_claims(giveaway_id, user_id);
 CREATE TABLE IF NOT EXISTS giveaway_device_claims (
  giveaway_id INTEGER NOT NULL,
  identifier_hash TEXT NOT NULL,
@@ -1538,22 +1548,37 @@ def claim_device_for_join(gid: int, user_id: int, device_id: str | None,
                 record_anti_twin_link(int(legacy["user_id"]),user_id,gid,"device_uuid")
                 return int(legacy["user_id"])
 
-    # IP проверяется дополнительно даже при наличии UUID/Installation ID.
-    # Если другой Telegram-аккаунт уже зарегистрировался с этого IP в конкурсе,
-    # повторная регистрация блокируется. Отменённые участия тоже учитываются.
-    if ip_address:
-        ip_conflict = db.execute(
-            "SELECT user_id FROM participants WHERE giveaway_id=? AND ip_address=? AND user_id!=? "
-            "UNION ALL SELECT user_id FROM participant_withdrawals WHERE giveaway_id=? AND ip_address=? AND user_id!=? LIMIT 1",
-            (gid, ip_address, user_id, gid, ip_address, user_id)
-        ).fetchone()
-        if ip_conflict:
-            conflict_user = int(ip_conflict["user_id"])
-            record_anti_twin_link(user_id, conflict_user, gid, "ip_address")
-            record_anti_twin_link(conflict_user, user_id, gid, "ip_address")
-            return conflict_user
+    # IP сам по себе не блокирует. Сверяем его с отпечатком доступных
+    # характеристик браузера/устройства; одинаковый IP с другим устройством разрешён.
+    ip_device_hashes = None
+    if ip_address and metadata:
+        stable_metadata = {
+            key: str(metadata.get(key) or "").strip().lower()
+            for key in ("user_agent", "platform", "language")
+        }
+        if stable_metadata["user_agent"] and stable_metadata["platform"]:
+            ip_hash = _anti_twin_identifier_hash("ip:" + ip_address)
+            metadata_hash = _anti_twin_identifier_hash(
+                "device-metadata:" + json.dumps(stable_metadata, sort_keys=True, separators=(",", ":"))
+            )
+            ip_device_hashes = (ip_hash, metadata_hash)
+            ip_conflict = db.execute(
+                "SELECT user_id FROM giveaway_ip_device_claims "
+                "WHERE giveaway_id=? AND ip_hash=? AND metadata_hash=? AND user_id!=?",
+                (gid, ip_hash, metadata_hash, user_id)
+            ).fetchone()
+            if ip_conflict:
+                conflict_user = int(ip_conflict["user_id"])
+                record_anti_twin_link(user_id, conflict_user, gid, "ip_device_match")
+                record_anti_twin_link(conflict_user, user_id, gid, "ip_device_match")
+                return conflict_user
 
     stamp = now_ts()
+    if ip_device_hashes:
+        db.execute(
+            "INSERT OR IGNORE INTO giveaway_ip_device_claims(giveaway_id,ip_hash,metadata_hash,user_id,claimed_at) VALUES(?,?,?,?,?)",
+            (gid, ip_device_hashes[0], ip_device_hashes[1], user_id, stamp)
+        )
     metadata_json = json.dumps(metadata or {}, ensure_ascii=False, separators=(",", ":"))
     for kind, value in identifiers:
         digest = _anti_twin_identifier_hash(value)
