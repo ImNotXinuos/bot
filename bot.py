@@ -467,8 +467,12 @@ async def web_channel_blacklist(request):
             kind=str(data.get("identifier_type") or "")
             if kind not in ("device_uuid","installation_id"): raise web.HTTPBadRequest(text="Неизвестный тип идентификатора")
             if len(reason)<3: raise web.HTTPBadRequest(text="Укажите причину (минимум 3 символа)")
-            registered=db.execute("""SELECT 1 FROM giveaway_device_claims c JOIN giveaways g ON g.id=c.giveaway_id
-                WHERE c.identifier_hash=? AND g.channel_id=? LIMIT 1""",(digest,channel_key)).fetchone()
+            registered=db.execute("""SELECT 1 FROM giveaway_device_claims c
+                JOIN giveaways g ON g.id=c.giveaway_id
+                JOIN device_identifier_registry r ON r.identifier_hash=c.identifier_hash
+                WHERE c.identifier_hash=? AND r.identifier_type=? AND
+                (g.channel_id=? OR g.channel_id IN (SELECT channel_alias FROM anti_twin_channel_aliases WHERE channel_id=?))
+                LIMIT 1""",(digest,kind,channel_key,channel_key)).fetchone()
             if not registered: raise web.HTTPBadRequest(text="Этот идентификатор не встречался в конкурсах выбранного канала")
             db.execute("""INSERT INTO anti_twin_channel_identifier_blacklist(channel_id,identifier_hash,identifier_type,reason,created_by,created_at,active)
                 VALUES(?,?,?,?,?,?,1) ON CONFLICT(channel_id,identifier_hash) DO UPDATE SET identifier_type=excluded.identifier_type,
