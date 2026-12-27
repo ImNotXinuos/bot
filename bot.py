@@ -386,13 +386,14 @@ async def verify_channel_block_admin(request, raw_channel):
     channel_key, title = await resolve_channel_scope(bot, raw_channel)
     try:
         me = await bot.get_me()
-        bot_member = await bot.get_chat_member(int(channel_key), me.id)
-        admin_member = await bot.get_chat_member(int(channel_key), uid)
+        chat = await bot.get_chat(int(channel_key))
+        bot_member = await bot.get_chat_member(chat.id, me.id)
+        admin_member = await bot.get_chat_member(chat.id, uid)
     except Exception:
         raise web.HTTPForbidden(text="Бот должен быть администратором канала, а у вас должны быть права администратора.")
-    if getattr(bot_member, "status", "") not in ("administrator", "creator"):
+    if not is_telegram_channel_admin(bot_member):
         raise web.HTTPForbidden(text="Бот не является администратором этого канала.")
-    if getattr(admin_member, "status", "") not in ("administrator", "creator"):
+    if not is_telegram_channel_admin(admin_member):
         raise web.HTTPForbidden(text="Управлять блокировками могут только администраторы этого канала.")
     return channel_key, title
 
@@ -1104,6 +1105,12 @@ async def web_action(request):
         return web.json_response({"ok": True, "message": "Конкурс отменён"})
     raise web.HTTPNotFound(text="Неизвестное действие")
 
+def is_telegram_channel_admin(member):
+    status = getattr(member, "status", "")
+    status = getattr(status, "value", status)
+    return str(status).lower() in ("administrator", "creator")
+
+
 def save_user_channel(user_id: int, chat):
     channel_id = str(chat.id)
     stamp = now_ts()
@@ -1137,9 +1144,11 @@ async def web_user_channels(request):
             chat = await bot.get_chat(raw)
             bot_member = await bot.get_chat_member(chat.id, me.id)
             user_member = await bot.get_chat_member(chat.id, uid)
-            if bot_member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
+            if not is_telegram_channel_admin(bot_member):
                 continue
-            if user_member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
+            if not is_telegram_channel_admin(user_member):
+                log.info("Saved channel %s skipped for user %s: Telegram reports status=%s",
+                         chat.id, uid, getattr(user_member.status, "value", user_member.status))
                 continue
             if not any(x["channel_id"] == str(chat.id) for x in channels):
                 save_user_channel(uid, chat)
@@ -1162,15 +1171,18 @@ async def web_check_channel(request):
         raise web.HTTPBadRequest(text="Сначала укажите канал")
     bot = request.app["bot"]
     try:
-        owner_member = await bot.get_chat_member(channel, uid)
-        if owner_member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
-            raise web.HTTPForbidden(text="Ваш аккаунт не является администратором этого канала")
-        bot_member = await bot.get_chat_member(channel, (await bot.get_me()).id)
-        if bot_member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
+        chat = await bot.get_chat(channel)
+        owner_member = await bot.get_chat_member(chat.id, uid)
+        if not is_telegram_channel_admin(owner_member):
+            status = getattr(owner_member.status, "value", owner_member.status)
+            log.warning("Channel preflight denied: user=%s channel=%s returned_status=%s",
+                        uid, chat.id, status)
+            raise web.HTTPForbidden(text=f"Telegram сообщает, что ваш аккаунт не администратор этого канала (статус: {status})")
+        bot_member = await bot.get_chat_member(chat.id, (await bot.get_me()).id)
+        if not is_telegram_channel_admin(bot_member):
             raise web.HTTPBadRequest(text="Бот не назначен администратором канала")
         if not getattr(bot_member, "can_post_messages", False):
             raise web.HTTPBadRequest(text="У бота нет права публиковать сообщения")
-        chat = await bot.get_chat(channel)
         save_user_channel(uid, chat)
         return web.json_response({"ok": True, "message": "Права проверены, канал сохранён в вашем списке", "channel": chat.title or channel})
     except web.HTTPException:
@@ -1248,13 +1260,16 @@ async def web_create_giveaway(request):
             extra_channels.append(item)
     for target_channel in [channel] + extra_channels:
         try:
-            member = await bot.get_chat_member(target_channel, uid)
-            if member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
-                raise web.HTTPForbidden(text=f"Вы должны быть администратором канала {target_channel}")
-            bot_member = await bot.get_chat_member(target_channel, (await bot.get_me()).id)
-            if bot_member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR) or not getattr(bot_member, "can_post_messages", False):
-                raise web.HTTPBadRequest(text=f"Добавьте бота администратором канала {target_channel} с правом публикации")
             channel_chat = await bot.get_chat(target_channel)
+            member = await bot.get_chat_member(channel_chat.id, uid)
+            if not is_telegram_channel_admin(member):
+                status = getattr(member.status, "value", member.status)
+                log.warning("Giveaway creation denied: user=%s channel=%s returned_status=%s",
+                            uid, channel_chat.id, status)
+                raise web.HTTPForbidden(text=f"Ваш аккаунт не администратор канала {channel_chat.title or target_channel} (статус Telegram: {status})")
+            bot_member = await bot.get_chat_member(channel_chat.id, (await bot.get_me()).id)
+            if not is_telegram_channel_admin(bot_member) or not getattr(bot_member, "can_post_messages", False):
+                raise web.HTTPBadRequest(text=f"Добавьте бота администратором канала {channel_chat.title or target_channel} с правом публикации")
             save_user_channel(uid, channel_chat)
         except web.HTTPException:
             raise
