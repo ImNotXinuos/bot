@@ -175,13 +175,23 @@ def _stepup_consume(user_id: int, token: str | None) -> bool:
     if not token:
         return False
     digest = _anti_twin_identifier_hash("stepup:" + token)
-    row = db.execute("SELECT token_hash FROM anti_twin_stepup_tokens WHERE token_hash=? AND user_id=? AND expires_at>? AND used_at IS NULL",
-                     (digest, user_id, now_ts())).fetchone()
-    if not row:
-        return False
-    db.execute("UPDATE anti_twin_stepup_tokens SET used_at=? WHERE token_hash=? AND used_at IS NULL", (now_ts(), digest))
-    db.commit()
-    return True
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        row = db.execute("SELECT token_hash FROM anti_twin_stepup_tokens WHERE token_hash=? AND user_id=? AND expires_at>? AND used_at IS NULL",
+                         (digest, user_id, now_ts())).fetchone()
+        if not row:
+            db.rollback()
+            return False
+        cur = db.execute("UPDATE anti_twin_stepup_tokens SET used_at=? WHERE token_hash=? AND user_id=? AND used_at IS NULL",
+                         (now_ts(), digest, user_id))
+        if cur.rowcount != 1:
+            db.rollback()
+            return False
+        db.commit()
+        return True
+    except Exception:
+        db.rollback()
+        raise
 
 
 def anti_twin_risk_for_join(user_id: int, device_id: str | None, installation_id: str | None) -> dict:
