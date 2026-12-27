@@ -395,13 +395,39 @@ async def web_sms_verify(request):
 
 async def web_sms_resend(request):
     uid = int(request["tg_user"]["id"])
+    if not (TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and TWILIO_FROM_NUMBER):
+        raise web.HTTPServiceUnavailable(text="SMS-провайдер не настроен.")
     row = db.execute("SELECT phone_ciphertext FROM anti_twin_sms WHERE user_id=?", (uid,)).fetchone()
     if not row:
         raise web.HTTPBadRequest(text="Сначала подтвердите номер телефона.")
-    data = {"phone": "", "consent": True}
-    # Reuse the normal sender without exposing the stored number to the client.
-    request._read_bytes = json.dumps(data).encode()
-    return await web_sms_send(request)
+    previous = db.execute("SELECT created_at FROM anti_twin_sms_codes WHERE user_id=?", (uid,)).fetchone()
+    if previous and now_ts()-int(previous["created_at"]) < 60:
+        raise web.HTTPTooManyRequests(text="Повторная отправка SMS доступна через минуту.")
+    encrypted = row["phone_ciphertext"]
+    phone = _phone_cipher().decrypt(encrypted.encode()).decode()
+    code = f"{secrets.randbelow(1000000):06d}"
+    code_hash = _sms_hash(str(uid) + ":" + code)
+    phone_hash = _sms_hash(phone)
+    url = f"https://api.twilio.com/2010-04-01/Accounts/{TWILIO_ACCOUNT_SID}/Messages.json"
+    import aiohttp
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(url, data={"To":phone,"From":TWILIO_FROM_NUMBER,
+                "Body":f"Код подтверждения Giveaway: {code}. Никому его не сообщайте."},
+                auth=aiohttp.BasicAuth(TWILIO_ACCOUNT_SID,TWILIO_AUTH_TOKEN), timeout=aiohttp.ClientTimeout(total=15)) as response:
+                if response.status >= 300:
+                    log.warning("Twilio SMS resend failed: HTTP %s", response.status)
+                    raise web.HTTPBadGateway(text="SMS-провайдер не смог отправить сообщение.")
+    except web.HTTPException:
+        raise
+    except Exception:
+        log.exception("SMS provider resend failed")
+        raise web.HTTPBadGateway(text="Не удалось связаться с SMS-провайдером.")
+    db.execute("INSERT INTO anti_twin_sms_codes(user_id,phone_ciphertext,phone_hash,code_hash,expires_at,attempts,created_at) VALUES(?,?,?,?,?,0,?) "
+               "ON CONFLICT(user_id) DO UPDATE SET phone_ciphertext=excluded.phone_ciphertext,phone_hash=excluded.phone_hash,code_hash=excluded.code_hash,expires_at=excluded.expires_at,attempts=0,created_at=excluded.created_at",
+               (uid, encrypted, phone_hash, code_hash, now_ts()+300, now_ts()))
+    db.commit()
+    return web.json_response({"ok":True,"message":"SMS отправлено. Код действует 5 минут."})
 
 
 async def web_global_blacklist(request):
