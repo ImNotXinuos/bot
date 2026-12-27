@@ -315,3 +315,20 @@ dialog::backdrop{animation:backdropEnter .25s ease both}
  #list .giveaway-card.reveal-card{opacity:0;transform:none;filter:none;transition:opacity .3s ease}
  #list .giveaway-card.reveal-card.is-visible{opacity:1;transform:none;filter:none}
 }
+
+
+/* Native scroll-driven reveal: tied to each card entering the scrollport, not JS scroll events. */
+@supports (animation-timeline: view()) {
+ #list .giveaway-card.reveal-card {
+  animation-name: giveawayCardScrollReveal;
+  animation-duration: 1ms;
+  animation-timing-function: linear;
+  animation-fill-mode: both;
+  animation-timeline: view(block);
+  animation-range: entry 0% entry 38%;
+ }
+ @keyframes giveawayCardScrollReveal {
+  from { opacity: 0; transform: translate3d(0,42px,0) scale(.975); filter: blur(5px); }
+  to { opacity: 1; transform: translate3d(0,0,0) scale(1); filter: blur(0); }
+ }
+}
