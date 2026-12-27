@@ -3,3 +3,4 @@ aiohttp
 python-dotenv
 tzdata
 cryptography>=41.0.0
+webauthn>=2.2,<3
