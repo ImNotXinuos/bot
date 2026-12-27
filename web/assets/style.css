@@ -140,3 +140,20 @@ footer{margin-top:38px;color:#667488;font-size:11px;text-align:center}
 .telegram-preview-button{margin:0 10px 10px;padding:10px 12px;border:1px solid #38536a;border-radius:8px;background:#22394b;color:#75b5f5;text-align:center;font-weight:600}
 .preview-dialog-actions{display:flex;justify-content:flex-end;margin-top:12px}
 .preview-dialog-actions button{padding:11px 16px}
+
+/* Dedicated global blacklist workspace */
+.blocks-layout{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,310px),1fr));gap:14px;align-items:start}
+.block-section{min-width:0;padding:17px;border:1px solid #2a3545;border-radius:15px;background:linear-gradient(155deg,#151c27,#10151e 78%)}
+.block-section h3{margin:0 0 7px;color:#f0f4fb;font-size:16px}
+.block-section>p{margin:0 0 14px;line-height:1.5}
+.block-section label{display:grid;gap:6px;margin:10px 0;color:#aebbd0;font-size:12px}
+.block-section input,.block-section select{width:100%;min-width:0;padding:11px 12px;border:1px solid #34445a;border-radius:9px;background:#0d131c;color:#eef4fc}
+.block-section>button,.block-actions button{width:100%;margin-top:7px}
+.block-actions{display:grid;gap:7px}
+.block-list{display:grid;gap:8px;margin-top:18px;padding-top:14px;border-top:1px solid #273344}
+.block-list>b{color:#dce7f5;font-size:13px}
+.block-mark{display:inline-flex;margin:5px 0 0 7px;padding:3px 7px;border:1px solid #75404a;border-radius:6px;background:#351d26;color:#ff9eaa;font-size:9px;font-weight:800;letter-spacing:.45px;vertical-align:middle}
+.block-section .claim-row{gap:9px;padding:10px 0;border-bottom:1px solid #263142}
+.block-section .claim-row>div{min-width:0;overflow-wrap:anywhere}
+.block-section .claim-row button{flex:none}
+@media(max-width:480px){.blocks-layout{grid-template-columns:1fr}.block-section{padding:14px}}
