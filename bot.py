@@ -369,7 +369,14 @@ async def resolve_channel_scope(bot, raw_channel):
         chat = await bot.get_chat(raw)
     except Exception:
         raise web.HTTPBadRequest(text="Не удалось найти канал. Проверьте @username или добавьте бота администратором.")
-    return str(chat.id), (getattr(chat, "title", None) or getattr(chat, "username", None) or raw)
+    channel_key = str(chat.id)
+    aliases = {raw, channel_key}
+    if getattr(chat, "username", None):
+        aliases.add("@" + str(chat.username).lstrip("@"))
+    for alias in aliases:
+        db.execute("INSERT OR IGNORE INTO anti_twin_channel_aliases(channel_id,channel_alias) VALUES(?,?)",(channel_key,alias))
+    db.commit()
+    return channel_key, (getattr(chat, "title", None) or getattr(chat, "username", None) or raw)
 
 
 async def verify_channel_block_admin(request, raw_channel):
@@ -417,9 +424,11 @@ async def web_channel_blacklist(request):
             FROM device_identifier_registry r
             JOIN giveaway_device_claims c ON c.identifier_hash=r.identifier_hash
             JOIN giveaways g ON g.id=c.giveaway_id
-            WHERE g.channel_id=? GROUP BY r.identifier_hash,r.identifier_type
+            WHERE (g.channel_id=? OR g.channel_id IN
+                   (SELECT channel_alias FROM anti_twin_channel_aliases WHERE channel_id=?))
+            GROUP BY r.identifier_hash,r.identifier_type
             ORDER BY MAX(r.last_seen) DESC LIMIT 500
-        """,(channel_key,)).fetchall()
+        """,(channel_key,channel_key)).fetchall()
         return web.json_response({"ok":True,"channel_id":channel_key,"channel_title":title,
                                   "users":users,"usernames":usernames,"identifiers":identifiers,"known_identifiers":known})
     data = await request.json()
@@ -622,13 +631,14 @@ async def web_giveaways(request):
 
 async def web_giveaway_participants(request):
     gid = int(request.match_info["gid"])
-    await web_owned_giveaway(request, gid)
+    ga = await web_owned_giveaway(request, gid)
+    channel_key, _channel_title = await resolve_channel_scope(request.app["bot"], ga["channel_id"])
     rows = db.execute(
         """SELECT p.user_id,p.name,p.joined_at,p.is_winner,
-                  EXISTS(SELECT 1 FROM anti_twin_channel_user_blacklist b JOIN giveaways g ON g.id=p.giveaway_id WHERE b.channel_id=g.channel_id AND b.user_id=p.user_id AND b.active=1) AS is_channel_blocked
+                  EXISTS(SELECT 1 FROM anti_twin_channel_user_blacklist b WHERE b.channel_id=? AND b.user_id=p.user_id AND b.active=1) AS is_channel_blocked
            FROM participants p WHERE p.giveaway_id=?
            ORDER BY joined_at,user_id""",
-        (gid,)
+        (channel_key, gid)
     ).fetchall()
     return web.json_response({"ok": True, "items": rows})
 
@@ -1504,6 +1514,9 @@ CREATE TABLE IF NOT EXISTS anti_twin_channel_identifier_blacklist (
  channel_id TEXT NOT NULL,identifier_hash TEXT NOT NULL,identifier_type TEXT NOT NULL,reason TEXT NOT NULL,
  created_by INTEGER NOT NULL,created_at INTEGER NOT NULL,active INTEGER NOT NULL DEFAULT 1,
  PRIMARY KEY(channel_id,identifier_hash)
+);
+CREATE TABLE IF NOT EXISTS anti_twin_channel_aliases (
+ channel_id TEXT NOT NULL,channel_alias TEXT NOT NULL,PRIMARY KEY(channel_id,channel_alias)
 );
 CREATE INDEX IF NOT EXISTS idx_channel_user_blacklist ON anti_twin_channel_user_blacklist(channel_id,active);
 CREATE INDEX IF NOT EXISTS idx_channel_username_blacklist ON anti_twin_channel_username_blacklist(channel_id,active);
