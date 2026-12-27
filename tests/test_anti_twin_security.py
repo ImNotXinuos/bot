@@ -215,6 +215,34 @@ class AntiTwinSecurityTests(unittest.IsolatedAsyncioTestCase):
                 "SELECT COUNT(*) AS n FROM anti_twin_account_links WHERE giveaway_id=?", (gid,)
             ).fetchone()["n"], 2)
 
+    async def test_web_join_blocks_second_account_from_same_ip_on_different_device(self):
+        gid = 876543
+        await self._create_active_giveaway(gid)
+
+        with patch.object(bot, "CHECK_SUBSCRIPTION", False), patch.object(bot, "log_giveaway_event"):
+            first = await self._web_join(
+                gid, 700011,
+                "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            )
+            self.assertEqual(first.status, 200)
+
+            # Same IP, but completely different browser/device identifiers.
+            second = await self._web_join(
+                gid, 700012,
+                "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+                "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+            )
+            self.assertEqual(second.status, 200)
+            rows = bot.db.execute(
+                "SELECT user_id FROM participants WHERE giveaway_id=? ORDER BY user_id", (gid,)
+            ).fetchall()
+            self.assertEqual([int(row["user_id"]) for row in rows], [700011])
+            self.assertGreaterEqual(bot.db.execute(
+                "SELECT COUNT(*) AS n FROM anti_twin_account_links WHERE giveaway_id=? AND identifier_type='ip_address'",
+                (gid,)
+            ).fetchone()["n"], 2)
+
     async def test_stepup_retry_requires_fresh_installation_proof_nonce(self):
         gid = 876542
         uid = 700003
