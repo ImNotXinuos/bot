@@ -28,3 +28,9 @@ jobs:
           BOT_TOKEN: "123456:TEST_TOKEN"
           DB_PATH: ":memory:"
         run: python -m unittest discover -s tests -v
+      - name: Install Chromium browser test
+        run: |
+          npm install --no-save playwright
+          npx playwright install --with-deps chromium
+      - name: IndexedDB installation key browser test
+        run: node tests/test_installation_key_browser.cjs
