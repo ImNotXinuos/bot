@@ -297,3 +297,22 @@ dialog::backdrop{animation:backdropEnter .25s ease both}
  *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important}
  .reveal-card{opacity:1!important;transform:none!important;filter:none!important}
 }
+
+/* Reliable scroll-triggered card reveal, including Telegram Android WebView */
+#list .giveaway-card.reveal-card{
+ opacity:0;
+ transform:translate3d(0,30px,0) scale(.985);
+ filter:blur(4px);
+ transition:opacity .72s cubic-bezier(.2,.7,.25,1),transform .78s cubic-bezier(.18,.72,.25,1),filter .72s ease;
+ transition-delay:var(--reveal-delay,0ms);
+ will-change:opacity,transform;
+}
+#list .giveaway-card.reveal-card.is-visible{
+ opacity:1;
+ transform:translate3d(0,0,0) scale(1);
+ filter:blur(0);
+}
+@media(prefers-reduced-motion:reduce){
+ #list .giveaway-card.reveal-card{opacity:0;transform:none;filter:none;transition:opacity .3s ease}
+ #list .giveaway-card.reveal-card.is-visible{opacity:1;transform:none;filter:none}
+}
