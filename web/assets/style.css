@@ -124,3 +124,19 @@ footer{margin-top:38px;color:#667488;font-size:11px;text-align:center}
  .giveaway-stats span{font-size:8px;letter-spacing:.3px}
 }
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;scroll-behavior:auto!important}}
+
+/* Telegram channel post preview: mirrors the real post structure (photo, HTML caption, inline button). */
+.preview-dialog{width:min(560px,calc(100% - 24px));max-height:92vh;overflow:auto}
+.telegram-preview-post{margin:16px 0;padding:0;overflow:hidden;border:1px solid #263548;border-radius:14px;background:#17212b;color:#f1f5f9;font:14px/1.45 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+.telegram-preview-head{display:flex;align-items:center;gap:10px;padding:12px 14px}
+.telegram-preview-avatar{display:grid;width:36px;height:36px;place-items:center;border-radius:50%;background:#2b5278;color:#fff;font-weight:800}
+.telegram-preview-head div{display:grid;gap:2px;min-width:0}
+.telegram-preview-head b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#75b5f5;font-size:14px}
+.telegram-preview-head small{color:#8e9eae;font-size:11px}
+.telegram-preview-photo{display:block;width:100%;max-height:420px;object-fit:contain;background:#0d141c}
+.telegram-preview-caption{padding:12px 14px 14px;white-space:pre-wrap;overflow-wrap:anywhere;color:#f1f5f9;font-size:14px;line-height:1.45}
+.telegram-preview-caption a{color:#75b5f5;text-decoration:underline}
+.telegram-preview-caption code,.telegram-preview-caption pre{padding:2px 4px;border-radius:4px;background:#263545}
+.telegram-preview-button{margin:0 10px 10px;padding:10px 12px;border:1px solid #38536a;border-radius:8px;background:#22394b;color:#75b5f5;text-align:center;font-weight:600}
+.preview-dialog-actions{display:flex;justify-content:flex-end;margin-top:12px}
+.preview-dialog-actions button{padding:11px 16px}
