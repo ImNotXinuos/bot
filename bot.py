@@ -213,6 +213,28 @@ async def web_giveaway_participants(request):
     return web.json_response({"ok": True, "items": rows})
 
 
+async def web_device_review(request):
+    gid = int(request.match_info["gid"])
+    await web_owned_giveaway(request, gid)
+    rows = db.execute(
+        """SELECT c.identifier_type,substr(c.identifier_hash,1,12) AS fingerprint,
+                  c.user_id,c.claimed_at,
+                  (SELECT COUNT(DISTINCT a.user_id) FROM device_identifier_accounts a
+                   WHERE a.identifier_hash=c.identifier_hash) AS linked_account_count,
+                  (SELECT GROUP_CONCAT(DISTINCT a.user_id) FROM device_identifier_accounts a
+                   WHERE a.identifier_hash=c.identifier_hash) AS linked_user_ids
+           FROM giveaway_device_claims c
+           WHERE c.giveaway_id=? ORDER BY c.claimed_at""",
+        (gid,)
+    ).fetchall()
+    events = db.execute(
+        "SELECT details,created_at FROM giveaway_events "
+        "WHERE giveaway_id=? AND event_type='anti_twin_blocked' ORDER BY id DESC LIMIT 100",
+        (gid,)
+    ).fetchall()
+    return web.json_response({"ok": True, "items": rows, "blocked_attempts": events})
+
+
 async def web_participant_exclude(request):
     gid = int(request.match_info["gid"])
     await web_owned_giveaway(request, gid)
@@ -778,6 +800,7 @@ async def start_webapp(bot):
     app.router.add_post("/api/join", web_join)
     app.router.add_get("/api/giveaways", web_giveaways)
     app.router.add_get("/api/giveaways/{gid}/participants", web_giveaway_participants)
+    app.router.add_get("/api/giveaways/{gid}/device-review", web_device_review)
     app.router.add_post("/api/giveaways/{gid}/participants/{user_id}/exclude", web_participant_exclude)
     app.router.add_post("/api/upload-photo", web_upload_photo)
     app.router.add_get("/api/giveaways/{gid}/preview", web_preview)
@@ -2035,6 +2058,10 @@ async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address:
                 if conflict_user:
                     db.rollback()
                     log.warning("Повторная регистрация с устройства: user=%s conflict=%s giveaway=%s", user.id, conflict_user, gid)
+                    log_giveaway_event(gid, "anti_twin_blocked", json.dumps({
+                        "attempted_user_id": user.id, "linked_user_id": conflict_user,
+                        "identifier_types": [name for name, value in (("device_uuid", device_id), ("installation_id", installation_id)) if value]
+                    }, ensure_ascii=False))
                     return await send_func("❌ <b>С этого устройства в этом конкурсе уже зарегистрирован другой аккаунт.</b>", back_kb)
                 db.execute("INSERT INTO participants (giveaway_id, user_id, name, joined_at, is_winner, ip_address, device_id) VALUES (?,?,?,?,1,?,?)",
                            (gid, user.id, user.full_name, now_ts(), ip_address, device_id))
@@ -2064,6 +2091,10 @@ async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address:
         if conflict_user:
             db.rollback()
             log.warning("Повторная регистрация с устройства: user=%s conflict=%s giveaway=%s", user.id, conflict_user, gid)
+            log_giveaway_event(gid, "anti_twin_blocked", json.dumps({
+                "attempted_user_id": user.id, "linked_user_id": conflict_user,
+                "identifier_types": [name for name, value in (("device_uuid", device_id), ("installation_id", installation_id)) if value]
+            }, ensure_ascii=False))
             return await send_func("❌ <b>С этого устройства в этом конкурсе уже зарегистрирован другой аккаунт.</b>", back_kb)
         cur = db.execute(
             "INSERT INTO participants (giveaway_id, user_id, name, joined_at, is_winner, ip_address, device_id) VALUES (?,?,?,?,0,?,?)",
