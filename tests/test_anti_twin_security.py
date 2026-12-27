@@ -239,7 +239,7 @@ class AntiTwinSecurityTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(first.status, 200)
 
-            # Same IP and same device characteristics: reject the second account.
+            # Same IP: reject the second account.
             second = await self._web_join(
                 gid, 700012,
                 "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
@@ -252,7 +252,7 @@ class AntiTwinSecurityTests(unittest.IsolatedAsyncioTestCase):
             ).fetchall()
             self.assertEqual([int(row["user_id"]) for row in rows], [700011])
 
-            # Same IP but different device characteristics: allow another real device.
+            # Same IP with different device characteristics is also blocked.
             third = await self._web_join(
                 gid, 700013,
                 "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
@@ -263,7 +263,7 @@ class AntiTwinSecurityTests(unittest.IsolatedAsyncioTestCase):
             rows = bot.db.execute(
                 "SELECT user_id FROM participants WHERE giveaway_id=? ORDER BY user_id", (gid,)
             ).fetchall()
-            self.assertEqual([int(row["user_id"]) for row in rows], [700011, 700013])
+            self.assertEqual([int(row["user_id"]) for row in rows], [700011])
             self.assertGreaterEqual(bot.db.execute(
                 "SELECT COUNT(*) AS n FROM anti_twin_account_links WHERE giveaway_id=? AND identifier_type='ip_match'",
                 (gid,)
