@@ -127,7 +127,10 @@ async def web_health(request):
     return web.json_response({"status": "ok", "app": "giveaway-miniapp"})
 
 WEBAUTHN_RP_ID = os.getenv("WEBAUTHN_RP_ID", "").strip() or (urllib.parse.urlparse(WEBAPP_URL).hostname or "")
-WEBAUTHN_ORIGIN = os.getenv("WEBAUTHN_ORIGIN", "").strip() or (WEBAPP_URL.rstrip("/") if WEBAPP_URL else "")
+_webapp_parsed = urllib.parse.urlparse(WEBAPP_URL)
+WEBAUTHN_ORIGIN = os.getenv("WEBAUTHN_ORIGIN", "").strip() or (
+    f"{_webapp_parsed.scheme}://{_webapp_parsed.netloc}" if _webapp_parsed.scheme and _webapp_parsed.netloc else ""
+)
 ANTI_TWIN_HIGH_RISK_THRESHOLD = max(1, min(100, int(os.getenv("ANTI_TWIN_HIGH_RISK_THRESHOLD", "70"))))
 TWILIO_ACCOUNT_SID = os.getenv("TWILIO_ACCOUNT_SID", "").strip()
 TWILIO_AUTH_TOKEN = os.getenv("TWILIO_AUTH_TOKEN", "").strip()
@@ -181,7 +184,7 @@ def _stepup_consume(user_id: int, token: str | None) -> bool:
     return True
 
 
-def anti_twin_risk_for_join(device_id: str | None, installation_id: str | None) -> dict:
+def anti_twin_risk_for_join(user_id: int, device_id: str | None, installation_id: str | None) -> dict:
     hashes = [_anti_twin_identifier_hash(v) for v in (device_id, installation_id) if v]
     linked = set()
     for digest in hashes:
@@ -192,6 +195,7 @@ def anti_twin_risk_for_join(device_id: str | None, installation_id: str | None) 
         ih = _anti_twin_identifier_hash(installation_id)
         key_versions = int(db.execute("SELECT COUNT(DISTINCT key_fingerprint) AS n FROM installation_key_registry WHERE installation_hash=?",
                                       (ih,)).fetchone()["n"])
+    linked.discard(int(user_id))
     linked_count = len(linked)
     score = min(100, linked_count * 35 + max(0, len(hashes)-1) * 10 + (15 if key_versions > 1 else 0))
     return {"score": score, "linked_accounts": sorted(linked), "key_versions": key_versions}
@@ -274,7 +278,7 @@ async def web_passkey_auth_options(request):
     for row in rows:
         try: transports = json.loads(row["transports_json"] or "[]")
         except Exception: transports = []
-        descriptors.append(PublicKeyCredentialDescriptor(id=_b64url_decode(row["credential_id"]), transports=transports or None))
+        descriptors.append(PublicKeyCredentialDescriptor(id=_b64url_decode(row["credential_id"])))
     options = generate_authentication_options(rp_id=rp_id, allow_credentials=descriptors,
                                                user_verification=UserVerificationRequirement.REQUIRED)
     challenge = _b64url_encode(options.challenge)
@@ -514,7 +518,7 @@ async def web_join(request):
             "user_id": user.id, "match_type": global_block["type"]
         }, ensure_ascii=False))
         raise web.HTTPForbidden(text="Участие недоступно: аккаунт или идентификатор установки находится в глобальном блок-листе.")
-    risk = anti_twin_risk_for_join(device_id, installation_id)
+    risk = anti_twin_risk_for_join(user.id, device_id, installation_id)
     if risk["score"] >= ANTI_TWIN_HIGH_RISK_THRESHOLD:
         stepup_token = str(data.get("step_up_token") or "")
         if not _stepup_consume(user.id, stepup_token):
