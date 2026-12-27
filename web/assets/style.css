@@ -172,3 +172,5 @@ footer{margin-top:38px;color:#667488;font-size:11px;text-align:center}
 .emoji-choice:active{transform:scale(.94);background:#29415b}
 .emoji-picker-note{display:block;margin-top:12px;line-height:1.45}
 @media(max-width:420px){.emoji-picker-dialog{padding:13px}.emoji-picker-grid{grid-template-columns:repeat(6,minmax(0,1fr))}}
+
+.emoji-pack-import{display:flex;gap:8px;margin:10px 0}.emoji-pack-import input{min-width:0;flex:1;background:#101722;border:1px solid var(--line);border-radius:10px;padding:11px;color:var(--text)}.emoji-pack-import button{white-space:nowrap}.emoji-choice{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;min-height:64px}.emoji-choice small{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:9px;color:var(--muted)}#emoji-pack-note{min-height:18px;margin:0 0 8px}
