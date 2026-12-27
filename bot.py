@@ -2233,6 +2233,11 @@ async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address:
                 conflict_user = claim_device_for_join(gid, user.id, device_id, installation_id, ip_address, device_metadata)
                 if conflict_user:
                     db.rollback()
+                    for kind, value in (("device_uuid", device_id), ("installation_id", installation_id)):
+                        if value:
+                            record_anti_twin_link(user.id, int(conflict_user), gid, kind)
+                            record_anti_twin_link(int(conflict_user), user.id, gid, kind)
+                    db.commit()
                     log.warning("Повторная регистрация с устройства: user=%s conflict=%s giveaway=%s", user.id, conflict_user, gid)
                     log_giveaway_event(gid, "anti_twin_blocked", json.dumps({
                         "attempted_user_id": user.id, "linked_user_id": conflict_user,
@@ -2269,6 +2274,11 @@ async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address:
         conflict_user = claim_device_for_join(gid, user.id, device_id, installation_id, ip_address, device_metadata)
         if conflict_user:
             db.rollback()
+            for kind, value in (("device_uuid", device_id), ("installation_id", installation_id)):
+                if value:
+                    record_anti_twin_link(user.id, int(conflict_user), gid, kind)
+                    record_anti_twin_link(int(conflict_user), user.id, gid, kind)
+            db.commit()
             log.warning("Повторная регистрация с устройства: user=%s conflict=%s giveaway=%s", user.id, conflict_user, gid)
             log_giveaway_event(gid, "anti_twin_blocked", json.dumps({
                 "attempted_user_id": user.id, "linked_user_id": conflict_user,
