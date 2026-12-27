@@ -8,11 +8,34 @@ await new Promise((resolve,reject)=>{const tx=db.transaction("keys","readwrite")
 localStorage.removeItem(sk);return{privateKey,publicKey:publicJwk}
 }finally{db.close()}}
 async function installationProof(gid){if(!window.crypto?.subtle||!installationId)return null;try{const stored=await loadOrCreateInstallationKey(),ts=Math.floor(Date.now()/1000),nonce=Array.from(crypto.getRandomValues(new Uint8Array(24)),v=>v.toString(16).padStart(2,"0")).join(""),uid=Number(tg?.initDataUnsafe?.user?.id||0),msg=[gid,uid,deviceId||"",installationId||"",ts,nonce].join("|"),sig=new Uint8Array(await crypto.subtle.sign({name:"ECDSA",hash:"SHA-256"},stored.privateKey,new TextEncoder().encode(msg)));let raw="";sig.forEach(v=>raw+=String.fromCharCode(v));return{public_key:stored.publicKey,signature:btoa(raw).replaceAll("+","-").replaceAll("/","_").replace(/=+$/,""),signed_at:ts,nonce}}catch(e){console.warn("Installation proof unavailable",e);return null}}const headers={Authorization:"tma "+init,"Content-Type":"application/json"};const el=id=>document.getElementById(id);const b64uToBytes=v=>{v=String(v||"").replace(/-/g,"+").replace(/_/g,"/");while(v.length%4)v+="=";return Uint8Array.from(atob(v),c=>c.charCodeAt(0))};const bytesToB64u=b=>{let s="";new Uint8Array(b).forEach(v=>s+=String.fromCharCode(v));return btoa(s).replaceAll("+","-").replaceAll("/","_").replace(/=+$/,"")};function serializeCredential(c){const r=c.response;const out={id:c.id,rawId:bytesToB64u(c.rawId),type:c.type,response:{clientDataJSON:bytesToB64u(r.clientDataJSON)}};if(r.attestationObject)out.response.attestationObject=bytesToB64u(r.attestationObject);if(r.authenticatorData)out.response.authenticatorData=bytesToB64u(r.authenticatorData);if(r.signature)out.response.signature=bytesToB64u(r.signature);if(r.userHandle)out.response.userHandle=bytesToB64u(r.userHandle);if(r.getTransports)out.response.transports=r.getTransports();return out}async function registerPasskey(){if(!window.PublicKeyCredential||!navigator.credentials)throw Error("Этот браузер не поддерживает Passkey");const options=await(await api("/api/security/passkey/register/options",{method:"POST",body:"{}"})).json();options.challenge=b64uToBytes(options.challenge);options.user.id=b64uToBytes(options.user.id);if(options.excludeCredentials)options.excludeCredentials=options.excludeCredentials.map(x=>({...x,id:b64uToBytes(x.id)}));const credential=await navigator.credentials.create({publicKey:options});if(!credential)throw Error("Регистрация Passkey отменена");const r=await api("/api/security/passkey/register/verify",{method:"POST",body:JSON.stringify(serializeCredential(credential))});return await r.json()}async function authenticatePasskey(){const options=await(await api("/api/security/passkey/auth/options",{method:"POST",body:"{}"})).json();options.challenge=b64uToBytes(options.challenge);if(options.allowCredentials)options.allowCredentials=options.allowCredentials.map(x=>({...x,id:b64uToBytes(x.id)}));const credential=await navigator.credentials.get({publicKey:options});if(!credential)throw Error("Подтверждение Passkey отменено");const r=await api("/api/security/passkey/auth/verify",{method:"POST",body:JSON.stringify(serializeCredential(credential))});return(await r.json()).step_up_token}async function obtainStepupToken(d){if(!d.passkey_available)throw Error("Дополнительная проверка недоступна для этого аккаунта. Попробуйте позже.");return await authenticatePasskey()}async function showAccountSecurity(){const status=await(await api("/api/security/status")).json();el("modal-title").textContent="Защита аккаунта";el("modal-body").innerHTML='<div class="editor-form"><div class="claim-row"><div><b>Passkey</b><div class="meta">'+(status.passkey_count?'Добавлено ключей: '+status.passkey_count+' · доступны для проверки: '+(status.passkey_eligible_count||0):'Не настроен')+'</div></div><span class="status '+(status.passkey_count?'finished':'')+'">'+(status.passkey_count?'Активен':'Не настроен')+'</span></div><button id="security-add-passkey" class="primary">Добавить Passkey</button><small class="meta">Passkey подтверждает владение ключом через системную биометрию или PIN устройства. Для дополнительной проверки при высоком риске используется ключ, зарегистрированный не менее 24 часов назад. Если такого ключа нет, один только риск-скор не блокирует участие — подозрение фиксируется для проверки организатором.</small></div>';el("modal").showModal();el("security-add-passkey").addEventListener("click",async()=>{try{const d=await registerPasskey();if(tg?.showAlert)tg.showAlert(d.message);else alert(d.message);await showAccountSecurity()}catch(e){if(tg?.showAlert)tg.showAlert(e.message);else alert(e.message)}})}let giveaways=[];async function api(url,opts={}){const r=await fetch(url,{...opts,headers:{...headers,...(opts.headers||{})}});if(!r.ok){const t=await r.text();throw Error(t||"Ошибка запроса")}return r}async function load(){el("list").innerHTML='<div class="loading">Загружаем конкурсы…</div>';try{const [meRes,gRes]=await Promise.all([api("/api/me"),api("/api/giveaways")]);const me=await meRes.json(),data=await gRes.json();el("username").textContent=me.user.name;el("blocks-tab").hidden=false;giveaways=data.items||[];render()}catch(e){el("list").innerHTML='<div class="empty error">'+esc(e.message)+'</div>'}}
+let revealScrollBound=false;
+function revealCardsInViewport(){
+ const cards=document.querySelectorAll("#list .giveaway-card.reveal-card:not(.is-visible)");
+ const viewportHeight=window.innerHeight||document.documentElement.clientHeight||700;
+ cards.forEach(card=>{
+  const rect=card.getBoundingClientRect();
+  if(rect.top<viewportHeight*.94&&rect.bottom>0){
+   card.classList.add("is-visible");
+  }
+ });
+}
 function observeRevealCards(){
  const cards=[...document.querySelectorAll("#list .giveaway-card")];
- if(!("IntersectionObserver" in window)){cards.forEach(x=>x.classList.add("is-visible"));return}
- const observer=new IntersectionObserver((entries,obs)=>{entries.forEach(entry=>{if(entry.isIntersecting){entry.target.classList.add("is-visible");obs.unobserve(entry.target)}})},{threshold:.08,rootMargin:"0px 0px -36px 0px"});
- cards.forEach((card,index)=>{card.classList.remove("is-visible");card.classList.add("reveal-card");card.style.setProperty("--reveal-delay",Math.min(index%4,3)*75+"ms");observer.observe(card)});
+ cards.forEach((card,index)=>{
+  card.classList.remove("is-visible");
+  card.classList.add("reveal-card");
+  card.style.setProperty("--reveal-delay",Math.min(index%3,2)*90+"ms");
+ });
+ if(!revealScrollBound){
+  const reveal=()=>revealCardsInViewport();
+  window.addEventListener("scroll",reveal,{passive:true});
+  document.addEventListener("scroll",reveal,{passive:true,capture:true});
+  window.addEventListener("resize",reveal,{passive:true});
+  if(window.visualViewport)window.visualViewport.addEventListener("resize",reveal,{passive:true});
+  revealScrollBound=true;
+ }
+ requestAnimationFrame(()=>revealCardsInViewport());
+ setTimeout(revealCardsInViewport,80);
 }
 function animatePanel(panel){
  if(!panel||panel.hidden)return;
