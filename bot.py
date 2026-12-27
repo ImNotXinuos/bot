@@ -339,7 +339,7 @@ async def web_sms_send(request):
         raise web.HTTPServiceUnavailable(text="SMS не настроены: владелец должен добавить TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN и TWILIO_FROM_NUMBER.")
     data = await request.json()
     phone = str(data.get("phone") or "").strip()
-    consent = bool(data.get("consent"))
+    consent = data.get("consent") is True
     existing = db.execute("SELECT phone_ciphertext FROM anti_twin_sms WHERE user_id=?", (uid,)).fetchone()
     if phone:
         if not consent:
@@ -383,7 +383,9 @@ async def web_sms_send(request):
 async def web_sms_verify(request):
     uid = int(request["tg_user"]["id"])
     data = await request.json()
-    code = re.sub(r"\D", "", str(data.get("code") or ""))
+    code = str(data.get("code") or "").strip()
+    if not re.fullmatch(r"\d{6}", code):
+        raise web.HTTPBadRequest(text="Введите шестизначный код из SMS.")
     row = db.execute("SELECT * FROM anti_twin_sms_codes WHERE user_id=? AND expires_at>?", (uid,now_ts())).fetchone()
     if not row:
         raise web.HTTPBadRequest(text="Код истёк. Запросите новый.")
