@@ -215,7 +215,11 @@ async def web_security_status(request):
     uid = int(request["tg_user"]["id"])
     passkeys = int(db.execute("SELECT COUNT(*) AS n FROM anti_twin_passkeys WHERE user_id=?", (uid,)).fetchone()["n"])
     sms = db.execute("SELECT verified_at FROM anti_twin_sms WHERE user_id=?", (uid,)).fetchone()
-    return web.json_response({"ok": True, "passkey_count": passkeys, "sms_verified": bool(sms),
+    eligible = passkeys if sms else int(db.execute(
+        "SELECT COUNT(*) AS n FROM anti_twin_passkeys WHERE user_id=? AND created_at<=?",
+        (uid, now_ts()-86400)).fetchone()["n"])
+    return web.json_response({"ok": True, "passkey_count": passkeys, "passkey_eligible_count": eligible,
+                              "sms_verified": bool(sms),
                               "sms_configured": bool(TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and TWILIO_FROM_NUMBER),
                               "high_risk_threshold": ANTI_TWIN_HIGH_RISK_THRESHOLD})
 
@@ -346,6 +350,10 @@ async def web_sms_send(request):
             raise web.HTTPBadRequest(text="Нужно согласие на обработку номера для SMS-подтверждения.")
         if not re.fullmatch(r"\+[1-9]\d{7,14}", phone):
             raise web.HTTPBadRequest(text="Введите номер в международном формате, например +31612345678.")
+        if existing:
+            saved_phone = _phone_cipher().decrypt(existing["phone_ciphertext"].encode()).decode()
+            if not hmac.compare_digest(saved_phone, phone):
+                raise web.HTTPConflict(text="Нельзя заменить подтверждённый номер через эту форму. Для смены номера сначала подтвердите старый номер.")
         encrypted = _phone_cipher().encrypt(phone.encode()).decode()
     elif existing:
         encrypted = existing["phone_ciphertext"]
@@ -560,8 +568,9 @@ async def web_join(request):
     if risk["score"] >= ANTI_TWIN_HIGH_RISK_THRESHOLD:
         stepup_token = str(data.get("step_up_token") or "")
         if not _stepup_consume(user.id, stepup_token):
-            passkey_count = int(db.execute("SELECT COUNT(*) AS n FROM anti_twin_passkeys WHERE user_id=?", (user.id,)).fetchone()["n"])
             sms_verified = bool(db.execute("SELECT 1 FROM anti_twin_sms WHERE user_id=?", (user.id,)).fetchone())
+            passkey_count = int(db.execute("SELECT COUNT(*) AS n FROM anti_twin_passkeys WHERE user_id=? AND created_at<=?",
+                                           (user.id, now_ts() if sms_verified else now_ts()-86400)).fetchone()["n"])
             log_giveaway_event(gid, "anti_twin_stepup_required", json.dumps({
                 "user_id": user.id, "risk_score": risk["score"], "linked_accounts": risk["linked_accounts"]
             }, ensure_ascii=False))
