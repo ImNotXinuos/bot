@@ -384,3 +384,51 @@ body.theme-newyear .theme-toggle-icon{background:linear-gradient(145deg,#e8f8ff,
 body.theme-newyear .theme-toggle-state{background:#315c7b;color:#effaff}
 @media(max-width:680px){.welcome{padding:22px 18px;align-items:flex-start;flex-direction:column}.theme-toggle{align-self:flex-start}}
 @media(max-width:680px){.welcome{padding:22px 18px;align-items:flex-start;flex-direction:column}.theme-toggle{align-self:flex-start}}
+
+
+/* Visual correction: calm controls in the contest creator and explicit cancelled state. */
+.create-box .primary,
+.create-box .step-actions .primary,
+.create-box .next-step{
+ background:linear-gradient(135deg,#347f79,#286a68)!important;
+ border:1px solid #438d86!important;
+ color:#f0fffc!important;
+ box-shadow:0 5px 14px #061b1b55,inset 0 1px #ffffff12!important;
+}
+.create-box .primary:hover,
+.create-box .step-actions .primary:hover,
+.create-box .next-step:hover{
+ background:linear-gradient(135deg,#3d8982,#317772)!important;
+ border-color:#5aa49b!important;
+}
+.create-box .secondary,
+.create-box button:not(.primary){
+ background:#182733!important;
+ border-color:#344b5a!important;
+ color:#c5d3dc!important;
+}
+.create-box .secondary:hover,
+.create-box button:not(.primary):hover{
+ background:#203542!important;
+ border-color:#4b6675!important;
+}
+.theme-toggle{
+ display:inline-flex;align-items:center;gap:8px;
+ padding:7px 10px;border:1px solid #344d5c;border-radius:11px;
+ background:#152430;color:#d4e1e8;box-shadow:none;
+ font-size:12px;font-weight:650;
+}
+.theme-toggle:hover{background:#1b303c;border-color:#52717e;box-shadow:0 0 0 2px #6b9aa018}
+.theme-toggle-icon{display:grid;place-items:center;width:25px;height:25px;border-radius:8px;background:#203744;color:#a8d7d9;font-size:14px}
+.theme-toggle-state{padding:3px 7px;border-radius:6px;background:#203b3d;color:#a9d8cd;font-size:10px;font-weight:750}
+.theme-toggle-label{color:#d7e3e9}
+.theme-newyear .theme-toggle{border-color:#49677d;background:#172b3d;color:#e3f2fa}
+.theme-newyear .theme-toggle:hover{background:#203b52;border-color:#6c91aa;box-shadow:0 0 0 2px #a9e4f414}
+.theme-newyear .theme-toggle-icon{background:#25445b;color:#c5eaff}
+.theme-newyear .theme-toggle-state{background:#294b63;color:#d5efff}
+.giveaway-card .status.cancelled{
+ border-color:#713f49!important;background:#3a2029!important;color:#ffabb5!important;
+}
+.status.cancelled{
+ border-color:#713f49!important;background:#3a2029!important;color:#ffabb5!important;
+}
