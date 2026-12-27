@@ -39,3 +39,57 @@
 .giveaway-card .status.finished{background:#2a3442;color:#bdc9d8}
 .list>.empty{grid-column:1/-1}
 @media(max-width:620px){.list{grid-template-columns:1fr;gap:12px}.giveaway-cover{height:126px}.giveaway-card-body{padding:15px}.giveaway-card h3{min-height:0}}
+
+
+/* Dashboard redesign v3: clear, high-contrast contest cards */
+:root{--accent:#b8f36b;--panel:#111820;--line:#283441;--muted:#91a0ad}
+body{background:radial-gradient(ellipse at 50% -30%,#253b31 0,transparent 46%),#080d11;color:#edf4ef}
+.shell{max-width:1120px;padding:28px 26px 52px}
+.mark{background:var(--accent);color:#10170d;box-shadow:none;border-radius:12px}
+.avatar{border-color:#34443a;color:var(--accent)}
+.welcome{padding:54px 0 27px}
+.welcome h1 span{color:var(--accent)}
+.welcome p,.brand small,.eyebrow{color:var(--muted)}
+.main-tabs{background:#10171d;border-color:#26333d;border-radius:13px;padding:5px}
+.tab{border-radius:9px}
+.tab.active{background:#26372a;border-color:#3e593c;color:#eaffd8}
+.tab-create{color:var(--accent)}
+.section-head{margin:34px 0 18px}
+.section-head h2{font-size:25px;letter-spacing:-.6px}
+.section-head>button{background:#18221d;border-color:#34483a}
+.list{grid-template-columns:repeat(auto-fill,minmax(min(100%,340px),1fr));gap:18px}
+.giveaway-card{position:relative;background:#10171d;border:1px solid #2b3942;border-radius:16px;box-shadow:0 10px 28px #0005;transition:transform .16s ease,border-color .16s ease}
+.giveaway-card:hover{transform:translateY(-3px);border-color:#78965d;box-shadow:0 16px 34px #0007}
+.giveaway-cover{height:178px;padding:15px;background:linear-gradient(135deg,#263a32,#18232a 58%,#344235)}
+.giveaway-cover:before{content:"GIVEAWAY";position:absolute;left:16px;bottom:13px;color:#ffffff22;font-size:30px;font-weight:900;letter-spacing:3px;z-index:0}
+.giveaway-cover:after{width:210px;height:210px;right:-60px;bottom:-140px;border-color:#c5f6a522;box-shadow:0 0 0 22px #c5f6a50a,0 0 0 48px #c5f6a507}
+.giveaway-cover-image{opacity:.64;filter:saturate(.82)}
+.giveaway-number{background:#0b111dcc;border-color:#ffffff30}
+.giveaway-card-body{padding:18px}
+.giveaway-channel{color:#a7bd9b;font-weight:700;letter-spacing:.25px}
+.giveaway-card h3{font-size:17px;line-height:1.42;min-height:4.05em;margin:9px 0 16px;color:#f0f5ef}
+.giveaway-stats{grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}
+.giveaway-stats>div,.giveaway-stats>div:last-child{grid-column:auto;padding:11px 9px;background:#0b1116;border:1px solid #26343b;border-radius:10px}
+.giveaway-stats b{font-size:14px;color:#e9f4e5}
+.giveaway-stats span{font-size:9px;letter-spacing:.55px;color:#8e9d99}
+.giveaway-card .actions{gap:7px;padding-top:14px;border-color:#26343b}
+.giveaway-card .actions button{flex:1 1 auto;min-height:36px;border-radius:9px;background:#1a252b;border-color:#34444b;color:#e1ebe4;font-size:11px}
+.giveaway-card .actions button.primary{background:var(--accent);border-color:var(--accent);color:#14200d}
+.giveaway-card .actions button.danger{background:#2c1c1c;border-color:#5a3434;color:#ffb6ad}
+.giveaway-card .status{background:#263d2b;color:#c9f49d;border:1px solid #45603b}
+.giveaway-card .status.finished{background:#273039;color:#c4d0d5;border-color:#3a4850}
+.create-box{background:#10171d;border-color:#283740}
+.create-box .primary{background:var(--accent);border-color:var(--accent);color:#14200d}
+.create-box .secondary{background:#1b2825}
+button{border-radius:9px}
+footer{color:#6e7c7d}
+@media(max-width:620px){
+ .shell{padding:18px 14px 36px}
+ .welcome{padding:42px 0 23px}
+ .list{grid-template-columns:1fr;gap:13px}
+ .giveaway-cover{height:156px}
+ .giveaway-card-body{padding:15px}
+ .giveaway-card h3{min-height:0}
+ .giveaway-stats{grid-template-columns:repeat(3,minmax(0,1fr))}
+ .giveaway-stats>div,.giveaway-stats>div:last-child{grid-column:auto}
+}
