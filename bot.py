@@ -67,6 +67,7 @@ BOT_USERNAME = ""  # сохраняется автоматически при с
 RESULTS_PHOTO = "https://i.ibb.co/9kHBkcD7/IMG-20261224-023759.jpg"
 OWNER_ID_RAW = os.getenv("OWNER_ID", "8032155670").strip()
 OWNER_ID = int(OWNER_ID_RAW) if OWNER_ID_RAW.isdigit() else 8032155670  # Telegram ID владельца бота
+ANTI_TWIN_SECRET = os.getenv("ANTI_TWIN_SECRET", BOT_TOKEN).strip() or BOT_TOKEN
 
 if not BOT_TOKEN:
     raise SystemExit("Заполните BOT_TOKEN в переменных окружения на хостинге!")
@@ -938,7 +939,7 @@ def fmt_ts(ts: int) -> str:
 
 def _anti_twin_identifier_hash(value: str) -> str:
     """HMAC-хеш идентификатора: исходные UUID не хранятся в глобальном реестре."""
-    return hmac.new(BOT_TOKEN.encode("utf-8"), value.encode("utf-8"), hashlib.sha256).hexdigest()
+    return hmac.new(ANTI_TWIN_SECRET.encode("utf-8"), value.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 def claim_device_for_join(gid: int, user_id: int, device_id: str | None,
@@ -983,7 +984,7 @@ def claim_device_for_join(gid: int, user_id: int, device_id: str | None,
     for kind, value in identifiers:
         digest = _anti_twin_identifier_hash(value)
         db.execute(
-            "INSERT INTO giveaway_device_claims(giveaway_id,identifier_hash,identifier_type,user_id,claimed_at) VALUES(?,?,?,?,?)",
+            "INSERT OR IGNORE INTO giveaway_device_claims(giveaway_id,identifier_hash,identifier_type,user_id,claimed_at) VALUES(?,?,?,?,?)",
             (gid, digest, kind, user_id, stamp)
         )
         db.execute(
