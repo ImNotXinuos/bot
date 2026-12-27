@@ -232,8 +232,8 @@ async def web_device_review(request):
         (gid,)
     ).fetchall()
     events = db.execute(
-        "SELECT details,created_at FROM giveaway_events "
-        "WHERE giveaway_id=? AND event_type='anti_twin_blocked' ORDER BY id DESC LIMIT 100",
+        "SELECT event_type,details,created_at FROM giveaway_events "
+        "WHERE giveaway_id=? AND event_type IN ('anti_twin_blocked','anti_twin_rate_limited') ORDER BY id DESC LIMIT 100",
         (gid,)
     ).fetchall()
     return web.json_response({"ok": True, "items": rows, "blocked_attempts": events})
