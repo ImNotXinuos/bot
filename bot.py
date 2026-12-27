@@ -3016,6 +3016,29 @@ async def help_cmd(m: Message, state: FSMContext):
     await m.answer(HELP)
 
 
+@router.message(Command("emojiid", "customemoji", "эмодзиid"))
+async def cmd_custom_emoji_id(m: Message):
+    """Показывает ID кастомных эмодзи из сообщения или ответа на него."""
+    source = m.reply_to_message or m
+    entities = list(source.entities or []) + list(source.caption_entities or [])
+    found = []
+    for entity in entities:
+        if getattr(entity.type, "value", entity.type) == "custom_emoji":
+            emoji_id = getattr(entity, "custom_emoji_id", None)
+            if emoji_id and emoji_id not in found:
+                found.append(emoji_id)
+    if not found:
+        return await m.answer(
+            "Не нашёл кастомных эмодзи. Отправь сообщение с Premium Emoji или ответь командой /emojiid на такое сообщение."
+        )
+    lines = ["<b>Найденные Telegram Custom Emoji:</b>"]
+    for emoji_id in found:
+        lines.append(f'<code>&lt;tg-emoji emoji-id="{html.escape(str(emoji_id))}"&gt;😀&lt;/tg-emoji&gt;</code>')
+    lines.append("\nСкопируй нужный тег и вставь его в текст конкурса в веб-приложении. "
+                 "В Telegram он отобразится как оригинальный кастомный эмодзи.")
+    await m.answer("\n".join(lines))
+
+
 @router.message(CommandStart())
 async def start(m: Message, bot: Bot, state: FSMContext):
     text = m.text or ""
