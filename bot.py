@@ -130,11 +130,17 @@ async def miniapp_auth(request, handler):
         return await handler(request)
     if request.path in ("/", "/favicon.ico") or request.path.startswith("/assets/") or request.path.startswith("/media/giveaway/") or request.path == "/health":
         return await handler(request)
+    # Некоторые прокси/хостинги удаляют Authorization перед передачей запроса приложению.
+    # Поэтому Mini App дублирует initData в отдельном заголовке, который используем как fallback.
     raw = request.headers.get("Authorization", "")
-    if not raw.startswith("tma "):
+    if raw.startswith("tma "):
+        init_data = raw[4:].strip()
+    else:
+        init_data = request.headers.get("X-Telegram-Init-Data", "").strip()
+    if not init_data:
         user, reason = None, "missing_tma_authorization"
     else:
-        user, reason = validate_telegram_init_data(raw[4:].strip())
+        user, reason = validate_telegram_init_data(init_data)
     if not user:
         # Не записываем initData, Telegram ID, подпись или токен в логи.
         log.warning("Mini App auth rejected: method=%s reason=%s path=%s origin=%s",
