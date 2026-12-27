@@ -158,24 +158,6 @@ footer{margin-top:38px;color:#667488;font-size:11px;text-align:center}
 .block-section .claim-row button{flex:none}
 @media(max-width:480px){.blocks-layout{grid-template-columns:1fr}.block-section{padding:14px}}
 
-/* Integrated Telegram Premium Emoji picker */
-.emoji-picker-dialog{width:min(560px,calc(100% - 24px));max-height:min(82vh,760px);padding:18px;border:1px solid #2c394b;border-radius:18px;background:#111823;color:#eef4fc}
-.emoji-picker-dialog::backdrop{background:rgba(0,0,0,.72);backdrop-filter:blur(4px)}
-.emoji-picker-dialog .modal-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px}
-.emoji-picker-dialog .modal-head h2{margin:0;font-size:19px}
-.emoji-picker-search{width:100%;padding:12px;border:1px solid #34445a;border-radius:10px;background:#0b111a;color:#fff;outline:none}
-.emoji-picker-categories{display:flex;gap:7px;overflow-x:auto;padding:12px 0;scrollbar-width:thin}
-.emoji-category{flex:none;padding:7px 10px;border:1px solid #2b394b;border-radius:9px;background:#172231;color:#b8c7d9;font-size:12px}
-.emoji-category.active{border-color:#68a8e8;background:#20354b;color:#fff}
-.emoji-picker-grid{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:7px;max-height:42vh;overflow-y:auto;padding:3px}
-.emoji-choice{display:grid;place-items:center;aspect-ratio:1;border:1px solid #263548;border-radius:10px;background:#182332;color:#fff;font-size:25px}
-.emoji-choice:active{transform:scale(.94);background:#29415b}
-.emoji-picker-note{display:block;margin-top:12px;line-height:1.45}
-@media(max-width:420px){.emoji-picker-dialog{padding:13px}.emoji-picker-grid{grid-template-columns:repeat(6,minmax(0,1fr))}}
-
-.emoji-pack-import{display:flex;gap:8px;margin:10px 0}.emoji-pack-import input{min-width:0;flex:1;background:#101722;border:1px solid var(--line);border-radius:10px;padding:11px;color:var(--text)}.emoji-pack-import button{white-space:nowrap}.emoji-choice{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;min-height:64px}.emoji-choice small{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:9px;color:var(--muted)}#emoji-pack-note{min-height:18px;margin:0 0 8px}
-
-
 /* 2026 interface refresh — clean, brandless organizer workspace */
 :root{
  --bg:#080d13;--surface:#101923;--surface-2:#152231;--surface-3:#1a2b3d;
@@ -272,7 +254,6 @@ dialog::backdrop{background:#02070bc9;backdrop-filter:blur(7px)}
 .contact-link{border-color:#39665f;background:#163331;color:#a9eee0}
 .status{border-color:#315f54;background:#15352f;color:#9ce7d2}
 .giveaway-card .status.finished{border-color:#3a4b5c;background:#202e3a;color:#c3d0db}
-.emoji-pack-import input{border-color:#304657;background:#0a141e}
 @media(max-width:680px){
  .shell{padding:18px 14px 42px}
  .welcome{margin:3px 0 18px;padding:25px 21px 24px;border-radius:17px}
@@ -290,4 +271,29 @@ dialog::backdrop{background:#02070bc9;backdrop-filter:blur(7px)}
  .main-tabs{flex-wrap:wrap}
  .main-tabs .tab{flex:1 1 auto}
  .main-tabs .tab-create{flex:1 1 100%}
+}
+
+/* Smooth interface motion and scroll reveals */
+html{scroll-behavior:smooth;scroll-padding-top:84px}
+button,.tab,.subtab,.giveaway-card,.item,.contact-link{transition:background-color .22s ease,border-color .22s ease,color .22s ease,box-shadow .28s ease,transform .28s cubic-bezier(.2,.75,.25,1),opacity .28s ease}
+button:hover{transform:translateY(-1px)}
+button:active{transform:translateY(0) scale(.975)}
+.tab,.subtab{transition:background .28s ease,border-color .28s ease,color .28s ease,transform .28s ease}
+.panel-enter{animation:panelEnter .42s cubic-bezier(.2,.75,.25,1) both;transform-origin:top center}
+@keyframes panelEnter{from{opacity:0;transform:translateY(13px) scale(.995);filter:blur(3px)}to{opacity:1;transform:translateY(0) scale(1);filter:blur(0)}}
+.reveal-card{opacity:0;transform:translateY(24px) scale(.985);filter:blur(3px);transition:opacity .62s ease,transform .68s cubic-bezier(.18,.72,.25,1),filter .62s ease;transition-delay:var(--reveal-delay,0ms)}
+.reveal-card.is-visible{opacity:1;transform:translateY(0) scale(1);filter:blur(0)}
+.giveaway-card:hover{transform:translateY(-5px) scale(1.006)}
+.create-step.step-enter{animation:stepEnter .34s cubic-bezier(.2,.75,.25,1) both}
+@keyframes stepEnter{from{opacity:0;transform:translateX(10px)}to{opacity:1;transform:translateX(0)}}
+dialog[open]{animation:dialogEnter .3s cubic-bezier(.2,.75,.25,1) both}
+dialog::backdrop{animation:backdropEnter .25s ease both}
+@keyframes dialogEnter{from{opacity:0;transform:translateY(12px) scale(.98)}to{opacity:1;transform:translateY(0) scale(1)}}
+@keyframes backdropEnter{from{opacity:0}to{opacity:1}}
+.welcome{animation:welcomeEnter .65s cubic-bezier(.18,.72,.25,1) both}
+@keyframes welcomeEnter{from{opacity:0;transform:translateY(16px)}to{opacity:1;transform:translateY(0)}}
+@media(prefers-reduced-motion:reduce){
+ html{scroll-behavior:auto}
+ *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important}
+ .reveal-card{opacity:1!important;transform:none!important;filter:none!important}
 }
