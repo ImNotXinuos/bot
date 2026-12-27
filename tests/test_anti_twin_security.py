@@ -181,11 +181,12 @@ class AntiTwinSecurityTests(unittest.IsolatedAsyncioTestCase):
         )
         bot.db.commit()
 
-    async def _web_join(self, gid, uid, device_id, installation_id, step_up_token=None):
+    async def _web_join(self, gid, uid, device_id, installation_id, step_up_token=None, device_metadata=None):
         payload = {
             "giveaway_id": gid,
             "device_id": device_id,
             "installation_id": installation_id,
+            "device_metadata": device_metadata or {},
             "installation_proof": make_installation_proof(gid, uid, device_id, installation_id),
         }
         if step_up_token:
@@ -215,31 +216,56 @@ class AntiTwinSecurityTests(unittest.IsolatedAsyncioTestCase):
                 "SELECT COUNT(*) AS n FROM anti_twin_account_links WHERE giveaway_id=?", (gid,)
             ).fetchone()["n"], 2)
 
-    async def test_web_join_blocks_second_account_from_same_ip_on_different_device(self):
+    async def test_web_join_matches_device_metadata_with_ip(self):
         gid = 876543
         await self._create_active_giveaway(gid)
+        phone_metadata = {
+            "user_agent": "telegram android webview test",
+            "platform": "linux armv8",
+            "language": "ru",
+        }
+        desktop_metadata = {
+            "user_agent": "desktop chrome test",
+            "platform": "win32",
+            "language": "ru",
+        }
 
         with patch.object(bot, "CHECK_SUBSCRIPTION", False), patch.object(bot, "log_giveaway_event"):
             first = await self._web_join(
                 gid, 700011,
                 "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
                 "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                device_metadata=phone_metadata,
             )
             self.assertEqual(first.status, 200)
 
-            # Same IP, but completely different browser/device identifiers.
+            # Same IP and same device characteristics: reject the second account.
             second = await self._web_join(
                 gid, 700012,
                 "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
                 "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+                device_metadata=phone_metadata,
             )
             self.assertEqual(second.status, 200)
             rows = bot.db.execute(
                 "SELECT user_id FROM participants WHERE giveaway_id=? ORDER BY user_id", (gid,)
             ).fetchall()
             self.assertEqual([int(row["user_id"]) for row in rows], [700011])
+
+            # Same IP but different device characteristics: allow another real device.
+            third = await self._web_join(
+                gid, 700013,
+                "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+                "ffffffff-ffff-4fff-8fff-ffffffffffff",
+                device_metadata=desktop_metadata,
+            )
+            self.assertEqual(third.status, 200)
+            rows = bot.db.execute(
+                "SELECT user_id FROM participants WHERE giveaway_id=? ORDER BY user_id", (gid,)
+            ).fetchall()
+            self.assertEqual([int(row["user_id"]) for row in rows], [700011, 700013])
             self.assertGreaterEqual(bot.db.execute(
-                "SELECT COUNT(*) AS n FROM anti_twin_account_links WHERE giveaway_id=? AND identifier_type='ip_address'",
+                "SELECT COUNT(*) AS n FROM anti_twin_account_links WHERE giveaway_id=? AND identifier_type='ip_device_match'",
                 (gid,)
             ).fetchone()["n"], 2)
 
