@@ -152,7 +152,8 @@ async def web_join(request):
         id=int(user_data["id"]),
         full_name=" ".join(x for x in [user_data.get("first_name", ""), user_data.get("last_name", "")] if x).strip() or "Пользователь"
     )
-    ip_address = request.remote
+    # На BotHost приложение может находиться за reverse proxy; X-Real-IP задаётся прокси.
+    ip_address = (request.headers.get("X-Real-IP") or request.remote or "").strip() or None
     captured = {"message": "Не удалось зарегистрировать участие"}
 
     async def capture_reply(message, keyboard=None, extra_data=None):
