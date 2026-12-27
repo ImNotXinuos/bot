@@ -1841,51 +1841,59 @@ def record_anti_twin_link(source_user_id: int,target_user_id: int,gid: int,ident
 def claim_device_for_join(gid: int, user_id: int, device_id: str | None,
                           installation_id: str | None, ip_address: str | None,
                           metadata: dict | None = None):
-    """Вызывать внутри BEGIN IMMEDIATE; резервирует ID на весь конкурс и обновляет историю."""
+    """UUID — основной идентификатор; IP используется только если UUID недоступен."""
     identifiers = []
     if device_id:
         identifiers.append(("device_uuid", device_id))
     if installation_id:
         identifiers.append(("installation_id", installation_id))
 
+    # Для жёсткой блокировки учитываем только UUID устройства.
+    # Installation ID остаётся в истории и аналитике, но сам по себе не блокирует вход.
     existing_user_hashes = {
         row["identifier_hash"] for row in db.execute(
-            "SELECT identifier_hash FROM giveaway_device_claims WHERE giveaway_id=? AND user_id=?",
+            "SELECT identifier_hash FROM giveaway_device_claims "
+            "WHERE giveaway_id=? AND user_id=? AND identifier_type='device_uuid'",
             (gid, user_id)
         ).fetchall()
     }
-    current_hashes = {_anti_twin_identifier_hash(value) for _, value in identifiers}
-    # Один Telegram-аккаунт также закрепляется за тем же устройством в рамках конкурса.
-    # Если участник отменил участие, смена устройства не создаёт новую попытку участия.
-    if existing_user_hashes and not (existing_user_hashes & current_hashes):
+    current_device_hash = _anti_twin_identifier_hash(device_id) if device_id else None
+
+    # После отмены участия аккаунт остаётся закреплён за исходным UUID.
+    if existing_user_hashes and (
+        not current_device_hash or current_device_hash not in existing_user_hashes
+    ):
         return user_id
 
-    for kind, value in identifiers:
-        digest = _anti_twin_identifier_hash(value)
+    # Один UUID — один Telegram-аккаунт в пределах конкретного конкурса.
+    if device_id:
         conflict = db.execute(
-            "SELECT user_id FROM giveaway_device_claims WHERE giveaway_id=? AND identifier_hash=? AND user_id!=?",
-            (gid, digest, user_id)
+            "SELECT user_id FROM giveaway_device_claims "
+            "WHERE giveaway_id=? AND identifier_hash=? AND identifier_type='device_uuid' AND user_id!=?",
+            (gid, current_device_hash, user_id)
         ).fetchone()
         if conflict:
-            record_anti_twin_link(user_id,int(conflict["user_id"]),gid,kind)
-            record_anti_twin_link(int(conflict["user_id"]),user_id,gid,kind)
-            return int(conflict["user_id"])
-        if kind == "device_uuid":
-            legacy = db.execute(
-                "SELECT user_id FROM participants WHERE giveaway_id=? AND device_id=? AND user_id!=? "
-                "UNION ALL SELECT user_id FROM participant_withdrawals WHERE giveaway_id=? AND device_id=? AND user_id!=? LIMIT 1",
-                (gid, value, user_id, gid, value, user_id)
-            ).fetchone()
-            if legacy:
-                record_anti_twin_link(user_id,int(legacy["user_id"]),gid,"device_uuid")
-                record_anti_twin_link(int(legacy["user_id"]),user_id,gid,"device_uuid")
-                return int(legacy["user_id"])
+            other_user = int(conflict["user_id"])
+            record_anti_twin_link(user_id, other_user, gid, "device_uuid")
+            record_anti_twin_link(other_user, user_id, gid, "device_uuid")
+            return other_user
 
-    # Жёсткое правило: в рамках одного конкурса один публичный IP — один Telegram-аккаунт.
-    # Отпечаток устройства не учитывается; ранее сохранённые IP+metadata claims тоже
-    # считаются занятыми, поэтому переход на эту схему не сбрасывает старые блокировки.
+        legacy = db.execute(
+            "SELECT user_id FROM participants WHERE giveaway_id=? AND device_id=? AND user_id!=? "
+            "UNION ALL SELECT user_id FROM participant_withdrawals WHERE giveaway_id=? AND device_id=? AND user_id!=? LIMIT 1",
+            (gid, device_id, user_id, gid, device_id, user_id)
+        ).fetchone()
+        if legacy:
+            other_user = int(legacy["user_id"])
+            record_anti_twin_link(user_id, other_user, gid, "device_uuid")
+            record_anti_twin_link(other_user, user_id, gid, "device_uuid")
+            return other_user
+
+    # IP — только резервный способ, когда браузер не смог получить UUID.
+    # Наличие UUID всегда отключает IP-сопоставление: общий Wi-Fi/VPN/NAT
+    # не должен мешать разным людям участвовать с разных устройств.
     ip_device_hashes = None
-    if ip_address:
+    if not device_id and ip_address:
         ip_hash = _anti_twin_identifier_hash("ip:" + ip_address)
         ip_conflict = db.execute(
             "SELECT user_id FROM giveaway_ip_device_claims "
@@ -1893,11 +1901,10 @@ def claim_device_for_join(gid: int, user_id: int, device_id: str | None,
             (gid, ip_hash, user_id)
         ).fetchone()
         if ip_conflict:
-            conflict_user = int(ip_conflict["user_id"])
-            record_anti_twin_link(user_id, conflict_user, gid, "ip_match")
-            record_anti_twin_link(conflict_user, user_id, gid, "ip_match")
-            return conflict_user
-        # Фиксированный metadata_hash делает IP уникальным независимо от устройства.
+            other_user = int(ip_conflict["user_id"])
+            record_anti_twin_link(user_id, other_user, gid, "ip_match")
+            record_anti_twin_link(other_user, user_id, gid, "ip_match")
+            return other_user
         ip_device_hashes = (ip_hash, _anti_twin_identifier_hash("ip-only-claim"))
 
     stamp = now_ts()
@@ -2919,7 +2926,7 @@ async def is_subscribed(bot: Bot, channel_id: str, user_id: int) -> bool:
 async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address: str | None = None,
                             device_id: str | None = None, installation_id: str | None = None,
                             device_metadata: dict | None = None):
-    """Регистрация участника с защитой от мультиаккаунтов (по IP и по Device UUID)"""
+    """Регистрация участника: UUID устройства основной, IP только резервный сигнал при отсутствии UUID."""
     async def send_func(msg, kb=None, extra_data=None):
         import inspect
         sig = inspect.signature(raw_send_func)
