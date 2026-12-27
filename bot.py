@@ -1086,7 +1086,12 @@ async def web_action(request):
         log_giveaway_event(gid, "results_published_retry", "manual retry from web dashboard")
         return web.json_response({"ok": True, "message": "Итоги успешно опубликованы"})
     if action == "reroll":
-        ok, message, chosen = await reroll_winners(bot, gid)
+        try:
+            reroll_data = await request.json() if request.can_read_body else {}
+            requested_winners = int(reroll_data.get("winners_cnt")) if reroll_data.get("winners_cnt") not in (None, "") else None
+        except (TypeError, ValueError, json.JSONDecodeError):
+            raise web.HTTPBadRequest(text="Укажите корректное количество новых победителей.")
+        ok, message, chosen = await reroll_winners(bot, gid, requested_winners)
         if not ok:
             raise web.HTTPConflict(text=message)
         return web.json_response({"ok": True, "message": message, "winners": chosen})
@@ -2484,7 +2489,7 @@ async def finish_timed(bot: Bot, gid: int):
     return bool(published)
 
 
-async def reroll_winners(bot: Bot, gid: int) -> tuple[bool, str, list[int]]:
+async def reroll_winners(bot: Bot, gid: int, requested_winners: int | None = None) -> tuple[bool, str, list[int]]:
     """Выбирает новых победителей, исключая всех победителей предыдущих попыток."""
     ga = get_ga(gid)
     if not ga:
@@ -2519,7 +2524,14 @@ async def reroll_winners(bot: Bot, gid: int) -> tuple[bool, str, list[int]]:
             return False, "Больше нет участников для выбора: остальные уже были победителями.", []
 
         pool = [row["user_id"] for row in candidates]
-        chosen = audited_draw(gid, pool, len(current), "reroll")
+        winner_count = len(current) if requested_winners is None else int(requested_winners)
+        if winner_count < 1 or winner_count > 100:
+            db.rollback()
+            return False, "Количество новых победителей должно быть от 1 до 100.", []
+        if winner_count > len(pool):
+            db.rollback()
+            return False, f"Доступно только {len(pool)} новых участников, нельзя выбрать {winner_count} победителей.", []
+        chosen = audited_draw(gid, pool, winner_count, "reroll")
         db.execute("UPDATE participants SET is_winner=0 WHERE giveaway_id=?", (gid,))
         db.executemany(
             "UPDATE participants SET is_winner=1 WHERE giveaway_id=? AND user_id=?",
