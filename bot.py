@@ -234,7 +234,9 @@ async def web_device_review(request):
                   (SELECT COUNT(DISTINCT a.user_id) FROM device_identifier_accounts a
                    WHERE a.identifier_hash=c.identifier_hash) AS linked_account_count,
                   (SELECT GROUP_CONCAT(DISTINCT a.user_id) FROM device_identifier_accounts a
-                   WHERE a.identifier_hash=c.identifier_hash) AS linked_user_ids
+                   WHERE a.identifier_hash=c.identifier_hash) AS linked_user_ids,
+                  (SELECT COUNT(DISTINCT k.key_fingerprint) FROM installation_key_registry k
+                   WHERE k.installation_hash=c.identifier_hash) AS key_versions
            FROM giveaway_device_claims c
            WHERE c.giveaway_id=? ORDER BY c.claimed_at""",
         (gid,)
@@ -1001,7 +1003,7 @@ def verify_installation_proof(gid: int, user_id: int, device_id: str | None,
             db.execute("DELETE FROM installation_key_nonces WHERE expires_at<?",(now_ts(),))
             db.execute("INSERT INTO installation_key_nonces(nonce_hash,expires_at) VALUES(?,?)",(nh,now_ts()+600))
             if installation_id:
-                ih=_anti_twin_identifier_hash("installation:"+installation_id); stamp=now_ts()
+                ih=_anti_twin_identifier_hash(installation_id); stamp=now_ts()
                 db.execute("INSERT OR IGNORE INTO installation_key_registry(installation_hash,key_fingerprint,first_seen,last_seen,last_user_id) VALUES(?,?,?,?,?)",(ih,fp,stamp,stamp,user_id))
                 db.execute("UPDATE installation_key_registry SET last_seen=?,last_user_id=? WHERE installation_hash=? AND key_fingerprint=?",(stamp,user_id,ih,fp))
             db.commit()
