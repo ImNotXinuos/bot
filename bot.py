@@ -1538,15 +1538,20 @@ def claim_device_for_join(gid: int, user_id: int, device_id: str | None,
                 record_anti_twin_link(int(legacy["user_id"]),user_id,gid,"device_uuid")
                 return int(legacy["user_id"])
 
-    # IP используется только если оба устойчивых идентификатора недоступны.
-    if not identifiers and ip_address:
-        legacy_ip = db.execute(
+    # IP проверяется дополнительно даже при наличии UUID/Installation ID.
+    # Если другой Telegram-аккаунт уже зарегистрировался с этого IP в конкурсе,
+    # повторная регистрация блокируется. Отменённые участия тоже учитываются.
+    if ip_address:
+        ip_conflict = db.execute(
             "SELECT user_id FROM participants WHERE giveaway_id=? AND ip_address=? AND user_id!=? "
             "UNION ALL SELECT user_id FROM participant_withdrawals WHERE giveaway_id=? AND ip_address=? AND user_id!=? LIMIT 1",
             (gid, ip_address, user_id, gid, ip_address, user_id)
         ).fetchone()
-        if legacy_ip:
-            return int(legacy_ip["user_id"])
+        if ip_conflict:
+            conflict_user = int(ip_conflict["user_id"])
+            record_anti_twin_link(user_id, conflict_user, gid, "ip_address")
+            record_anti_twin_link(conflict_user, user_id, gid, "ip_address")
+            return conflict_user
 
     stamp = now_ts()
     metadata_json = json.dumps(metadata or {}, ensure_ascii=False, separators=(",", ":"))
