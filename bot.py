@@ -126,6 +126,280 @@ async def miniapp_auth(request, handler):
 async def web_health(request):
     return web.json_response({"status": "ok", "app": "giveaway-miniapp"})
 
+WEBAUTHN_RP_ID = os.getenv("WEBAUTHN_RP_ID", "").strip() or (urllib.parse.urlparse(WEBAPP_URL).hostname or "")
+WEBAUTHN_ORIGIN = os.getenv("WEBAUTHN_ORIGIN", "").strip() or (WEBAPP_URL.rstrip("/") if WEBAPP_URL else "")
+ANTI_TWIN_HIGH_RISK_THRESHOLD = max(1, min(100, int(os.getenv("ANTI_TWIN_HIGH_RISK_THRESHOLD", "70"))))
+TWILIO_ACCOUNT_SID = os.getenv("TWILIO_ACCOUNT_SID", "").strip()
+TWILIO_AUTH_TOKEN = os.getenv("TWILIO_AUTH_TOKEN", "").strip()
+TWILIO_FROM_NUMBER = os.getenv("TWILIO_FROM_NUMBER", "").strip()
+
+
+def _b64url_encode(value: bytes) -> str:
+    return base64.urlsafe_b64encode(value).decode("ascii").rstrip("=")
+
+
+def _b64url_decode(value: str) -> bytes:
+    value = str(value or "")
+    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+
+
+def _webauthn_config():
+    if not WEBAUTHN_RP_ID or not WEBAUTHN_ORIGIN or not WEBAUTHN_ORIGIN.startswith("https://"):
+        raise web.HTTPServiceUnavailable(text="Passkey пока не настроен: задайте HTTPS WEBAPP_URL или WEBAUTHN_RP_ID и WEBAUTHN_ORIGIN.")
+    return WEBAUTHN_RP_ID, WEBAUTHN_ORIGIN
+
+
+def _phone_cipher():
+    from cryptography.fernet import Fernet
+    key = base64.urlsafe_b64encode(hashlib.sha256((ANTI_TWIN_SECRET + ":anti-twin-sms-v1").encode()).digest())
+    return Fernet(key)
+
+
+def _sms_hash(value: str) -> str:
+    return hmac.new(ANTI_TWIN_SECRET.encode(), ("sms:" + value).encode(), hashlib.sha256).hexdigest()
+
+
+def _stepup_issue(user_id: int, method: str) -> str:
+    token = secrets.token_urlsafe(32)
+    digest = _anti_twin_identifier_hash("stepup:" + token)
+    db.execute("INSERT INTO anti_twin_stepup_tokens(token_hash,user_id,method,expires_at,used_at) VALUES(?,?,?,?,NULL)",
+               (digest, user_id, method, now_ts() + 300))
+    db.commit()
+    return token
+
+
+def _stepup_consume(user_id: int, token: str | None) -> bool:
+    if not token:
+        return False
+    digest = _anti_twin_identifier_hash("stepup:" + token)
+    row = db.execute("SELECT token_hash FROM anti_twin_stepup_tokens WHERE token_hash=? AND user_id=? AND expires_at>? AND used_at IS NULL",
+                     (digest, user_id, now_ts())).fetchone()
+    if not row:
+        return False
+    db.execute("UPDATE anti_twin_stepup_tokens SET used_at=? WHERE token_hash=? AND used_at IS NULL", (now_ts(), digest))
+    db.commit()
+    return True
+
+
+def anti_twin_risk_for_join(device_id: str | None, installation_id: str | None) -> dict:
+    hashes = [_anti_twin_identifier_hash(v) for v in (device_id, installation_id) if v]
+    linked = set()
+    for digest in hashes:
+        linked.update(int(x["user_id"]) for x in db.execute(
+            "SELECT DISTINCT user_id FROM device_identifier_accounts WHERE identifier_hash=?", (digest,)).fetchall())
+    key_versions = 0
+    if installation_id:
+        ih = _anti_twin_identifier_hash(installation_id)
+        key_versions = int(db.execute("SELECT COUNT(DISTINCT key_fingerprint) AS n FROM installation_key_registry WHERE installation_hash=?",
+                                      (ih,)).fetchone()["n"])
+    linked_count = len(linked)
+    score = min(100, linked_count * 35 + max(0, len(hashes)-1) * 10 + (15 if key_versions > 1 else 0))
+    return {"score": score, "linked_accounts": sorted(linked), "key_versions": key_versions}
+
+
+async def web_security_status(request):
+    uid = int(request["tg_user"]["id"])
+    passkeys = int(db.execute("SELECT COUNT(*) AS n FROM anti_twin_passkeys WHERE user_id=?", (uid,)).fetchone()["n"])
+    sms = db.execute("SELECT verified_at FROM anti_twin_sms WHERE user_id=?", (uid,)).fetchone()
+    return web.json_response({"ok": True, "passkey_count": passkeys, "sms_verified": bool(sms),
+                              "sms_configured": bool(TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and TWILIO_FROM_NUMBER),
+                              "high_risk_threshold": ANTI_TWIN_HIGH_RISK_THRESHOLD})
+
+
+async def web_passkey_register_options(request):
+    uid = int(request["tg_user"]["id"])
+    rp_id, _ = _webauthn_config()
+    try:
+        from webauthn import generate_registration_options, options_to_json
+        from webauthn.helpers.structs import AuthenticatorSelectionCriteria, ResidentKeyRequirement, UserVerificationRequirement
+    except ImportError:
+        raise web.HTTPServiceUnavailable(text="Passkey-модуль не установлен. Требуется обновление зависимостей.")
+    options = generate_registration_options(
+        rp_id=rp_id, rp_name="Giveaway Security", user_id=str(uid).encode(),
+        user_name=str(uid), user_display_name="Telegram " + str(uid),
+        authenticator_selection=AuthenticatorSelectionCriteria(
+            resident_key=ResidentKeyRequirement.PREFERRED,
+            user_verification=UserVerificationRequirement.REQUIRED
+        )
+    )
+    challenge = _b64url_encode(options.challenge)
+    db.execute("INSERT INTO anti_twin_passkey_challenges(user_id,purpose,challenge,expires_at) VALUES(?,?,?,?) "
+               "ON CONFLICT(user_id,purpose) DO UPDATE SET challenge=excluded.challenge,expires_at=excluded.expires_at",
+               (uid, "register", challenge, now_ts()+300))
+    db.commit()
+    return web.json_response(json.loads(options_to_json(options)))
+
+
+async def web_passkey_register_verify(request):
+    uid = int(request["tg_user"]["id"])
+    rp_id, origin = _webauthn_config()
+    try:
+        from webauthn import verify_registration_response
+    except ImportError:
+        raise web.HTTPServiceUnavailable(text="Passkey-модуль не установлен.")
+    challenge = db.execute("SELECT challenge FROM anti_twin_passkey_challenges WHERE user_id=? AND purpose='register' AND expires_at>?",
+                           (uid, now_ts())).fetchone()
+    if not challenge:
+        raise web.HTTPBadRequest(text="Срок регистрации Passkey истёк. Повторите попытку.")
+    credential = await request.json()
+    try:
+        verified = verify_registration_response(
+            credential=credential, expected_challenge=_b64url_decode(challenge["challenge"]),
+            expected_rp_id=rp_id, expected_origin=origin, require_user_verification=True
+        )
+    except Exception as exc:
+        log.warning("Passkey registration rejected for user %s: %s", uid, type(exc).__name__)
+        raise web.HTTPBadRequest(text="Passkey не прошёл проверку. Попробуйте ещё раз.")
+    credential_id = _b64url_encode(verified.credential_id)
+    db.execute("INSERT OR REPLACE INTO anti_twin_passkeys(credential_id,user_id,public_key,sign_count,transports_json,created_at,last_used) VALUES(?,?,?,?,?,?,NULL)",
+               (credential_id, uid, _b64url_encode(verified.credential_public_key), int(verified.sign_count),
+                json.dumps(credential.get("response", {}).get("transports", [])), now_ts()))
+    db.execute("DELETE FROM anti_twin_passkey_challenges WHERE user_id=? AND purpose='register'", (uid,))
+    db.commit()
+    return web.json_response({"ok": True, "message": "Passkey добавлен. Теперь его можно использовать для подтверждения подозрительных входов."})
+
+
+async def web_passkey_auth_options(request):
+    uid = int(request["tg_user"]["id"])
+    rp_id, _ = _webauthn_config()
+    try:
+        from webauthn import generate_authentication_options, options_to_json
+        from webauthn.helpers.structs import PublicKeyCredentialDescriptor, UserVerificationRequirement
+    except ImportError:
+        raise web.HTTPServiceUnavailable(text="Passkey-модуль не установлен.")
+    rows = db.execute("SELECT credential_id,transports_json FROM anti_twin_passkeys WHERE user_id=?", (uid,)).fetchall()
+    if not rows:
+        raise web.HTTPNotFound(text="Для аккаунта ещё не зарегистрирован Passkey.")
+    descriptors = []
+    for row in rows:
+        try: transports = json.loads(row["transports_json"] or "[]")
+        except Exception: transports = []
+        descriptors.append(PublicKeyCredentialDescriptor(id=_b64url_decode(row["credential_id"]), transports=transports or None))
+    options = generate_authentication_options(rp_id=rp_id, allow_credentials=descriptors,
+                                               user_verification=UserVerificationRequirement.REQUIRED)
+    challenge = _b64url_encode(options.challenge)
+    db.execute("INSERT INTO anti_twin_passkey_challenges(user_id,purpose,challenge,expires_at) VALUES(?,?,?,?) "
+               "ON CONFLICT(user_id,purpose) DO UPDATE SET challenge=excluded.challenge,expires_at=excluded.expires_at",
+               (uid, "authenticate", challenge, now_ts()+300))
+    db.commit()
+    return web.json_response(json.loads(options_to_json(options)))
+
+
+async def web_passkey_auth_verify(request):
+    uid = int(request["tg_user"]["id"])
+    rp_id, origin = _webauthn_config()
+    try:
+        from webauthn import verify_authentication_response
+    except ImportError:
+        raise web.HTTPServiceUnavailable(text="Passkey-модуль не установлен.")
+    challenge = db.execute("SELECT challenge FROM anti_twin_passkey_challenges WHERE user_id=? AND purpose='authenticate' AND expires_at>?",
+                           (uid, now_ts())).fetchone()
+    if not challenge:
+        raise web.HTTPBadRequest(text="Срок проверки Passkey истёк. Повторите попытку.")
+    credential = await request.json()
+    credential_id = str(credential.get("id") or credential.get("rawId") or "")
+    row = db.execute("SELECT * FROM anti_twin_passkeys WHERE credential_id=? AND user_id=?", (credential_id, uid)).fetchone()
+    if not row:
+        raise web.HTTPForbidden(text="Этот Passkey не принадлежит аккаунту.")
+    try:
+        verified = verify_authentication_response(
+            credential=credential, expected_challenge=_b64url_decode(challenge["challenge"]),
+            expected_rp_id=rp_id, expected_origin=origin,
+            credential_public_key=_b64url_decode(row["public_key"]),
+            credential_current_sign_count=int(row["sign_count"]), require_user_verification=True
+        )
+    except Exception as exc:
+        log.warning("Passkey authentication rejected for user %s: %s", uid, type(exc).__name__)
+        raise web.HTTPForbidden(text="Passkey не прошёл проверку.")
+    db.execute("UPDATE anti_twin_passkeys SET sign_count=?,last_used=? WHERE credential_id=?",
+               (int(verified.new_sign_count), now_ts(), credential_id))
+    db.execute("DELETE FROM anti_twin_passkey_challenges WHERE user_id=? AND purpose='authenticate'", (uid,))
+    token = _stepup_issue(uid, "passkey")
+    db.commit()
+    return web.json_response({"ok": True, "step_up_token": token, "method": "passkey"})
+
+
+async def web_sms_send(request):
+    uid = int(request["tg_user"]["id"])
+    if not (TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and TWILIO_FROM_NUMBER):
+        raise web.HTTPServiceUnavailable(text="SMS не настроены: владелец должен добавить TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN и TWILIO_FROM_NUMBER.")
+    data = await request.json()
+    phone = str(data.get("phone") or "").strip()
+    consent = bool(data.get("consent"))
+    existing = db.execute("SELECT phone_ciphertext FROM anti_twin_sms WHERE user_id=?", (uid,)).fetchone()
+    if phone:
+        if not consent:
+            raise web.HTTPBadRequest(text="Нужно согласие на обработку номера для SMS-подтверждения.")
+        if not re.fullmatch(r"\+[1-9]\d{7,14}", phone):
+            raise web.HTTPBadRequest(text="Введите номер в международном формате, например +31612345678.")
+        encrypted = _phone_cipher().encrypt(phone.encode()).decode()
+    elif existing:
+        encrypted = existing["phone_ciphertext"]
+        phone = _phone_cipher().decrypt(encrypted.encode()).decode()
+    else:
+        raise web.HTTPBadRequest(text="Сначала укажите номер телефона и подтвердите согласие.")
+    previous = db.execute("SELECT created_at FROM anti_twin_sms_codes WHERE user_id=?", (uid,)).fetchone()
+    if previous and now_ts()-int(previous["created_at"]) < 60:
+        raise web.HTTPTooManyRequests(text="Повторная отправка SMS доступна через минуту.")
+    code = f"{secrets.randbelow(1000000):06d}"
+    code_hash = _sms_hash(str(uid) + ":" + code)
+    phone_hash = _sms_hash(phone)
+    url = f"https://api.twilio.com/2010-04-01/Accounts/{TWILIO_ACCOUNT_SID}/Messages.json"
+    import aiohttp
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(url, data={"To":phone,"From":TWILIO_FROM_NUMBER,
+                "Body":f"Код подтверждения Giveaway: {code}. Никому его не сообщайте."},
+                auth=aiohttp.BasicAuth(TWILIO_ACCOUNT_SID,TWILIO_AUTH_TOKEN), timeout=aiohttp.ClientTimeout(total=15)) as response:
+                if response.status >= 300:
+                    log.warning("Twilio SMS send failed: HTTP %s", response.status)
+                    raise web.HTTPBadGateway(text="SMS-провайдер не смог отправить сообщение.")
+    except web.HTTPException:
+        raise
+    except Exception as exc:
+        log.exception("SMS provider request failed")
+        raise web.HTTPBadGateway(text="Не удалось связаться с SMS-провайдером.")
+    db.execute("INSERT INTO anti_twin_sms_codes(user_id,phone_ciphertext,phone_hash,code_hash,expires_at,attempts,created_at) VALUES(?,?,?,?,?,0,?) "
+               "ON CONFLICT(user_id) DO UPDATE SET phone_ciphertext=excluded.phone_ciphertext,phone_hash=excluded.phone_hash,code_hash=excluded.code_hash,expires_at=excluded.expires_at,attempts=0,created_at=excluded.created_at",
+               (uid, encrypted, phone_hash, code_hash, now_ts()+300, now_ts()))
+    db.commit()
+    return web.json_response({"ok":True,"message":"SMS отправлено. Код действует 5 минут."})
+
+
+async def web_sms_verify(request):
+    uid = int(request["tg_user"]["id"])
+    data = await request.json()
+    code = re.sub(r"\D", "", str(data.get("code") or ""))
+    row = db.execute("SELECT * FROM anti_twin_sms_codes WHERE user_id=? AND expires_at>?", (uid,now_ts())).fetchone()
+    if not row:
+        raise web.HTTPBadRequest(text="Код истёк. Запросите новый.")
+    if int(row["attempts"]) >= 5:
+        raise web.HTTPTooManyRequests(text="Слишком много попыток. Запросите новый код позже.")
+    expected = _sms_hash(str(uid) + ":" + code)
+    if not hmac.compare_digest(expected,row["code_hash"]):
+        db.execute("UPDATE anti_twin_sms_codes SET attempts=attempts+1 WHERE user_id=?",(uid,))
+        db.commit()
+        raise web.HTTPBadRequest(text="Неверный код.")
+    db.execute("INSERT INTO anti_twin_sms(user_id,phone_ciphertext,phone_hash,verified_at) VALUES(?,?,?,?) "
+               "ON CONFLICT(user_id) DO UPDATE SET phone_ciphertext=excluded.phone_ciphertext,phone_hash=excluded.phone_hash,verified_at=excluded.verified_at",
+               (uid,row["phone_ciphertext"],row["phone_hash"],now_ts()))
+    db.execute("DELETE FROM anti_twin_sms_codes WHERE user_id=?",(uid,))
+    token = _stepup_issue(uid,"sms")
+    db.commit()
+    return web.json_response({"ok":True,"step_up_token":token,"method":"sms","message":"Номер подтверждён."})
+
+
+async def web_sms_resend(request):
+    uid = int(request["tg_user"]["id"])
+    row = db.execute("SELECT phone_ciphertext FROM anti_twin_sms WHERE user_id=?", (uid,)).fetchone()
+    if not row:
+        raise web.HTTPBadRequest(text="Сначала подтвердите номер телефона.")
+    data = {"phone": "", "consent": True}
+    # Reuse the normal sender without exposing the stored number to the client.
+    request._read_bytes = json.dumps(data).encode()
+    return await web_sms_send(request)
+
+
 async def web_global_blacklist(request):
     if int(request["tg_user"]["id"]) != OWNER_ID:
         raise web.HTTPForbidden(text="Доступ только владельцу бота")
@@ -240,6 +514,20 @@ async def web_join(request):
             "user_id": user.id, "match_type": global_block["type"]
         }, ensure_ascii=False))
         raise web.HTTPForbidden(text="Участие недоступно: аккаунт или идентификатор установки находится в глобальном блок-листе.")
+    risk = anti_twin_risk_for_join(device_id, installation_id)
+    if risk["score"] >= ANTI_TWIN_HIGH_RISK_THRESHOLD:
+        stepup_token = str(data.get("step_up_token") or "")
+        if not _stepup_consume(user.id, stepup_token):
+            passkey_count = int(db.execute("SELECT COUNT(*) AS n FROM anti_twin_passkeys WHERE user_id=?", (user.id,)).fetchone()["n"])
+            sms_verified = bool(db.execute("SELECT 1 FROM anti_twin_sms WHERE user_id=?", (user.id,)).fetchone())
+            log_giveaway_event(gid, "anti_twin_stepup_required", json.dumps({
+                "user_id": user.id, "risk_score": risk["score"], "linked_accounts": risk["linked_accounts"]
+            }, ensure_ascii=False))
+            return web.json_response({"ok":False,"verification_required":True,"risk_score":risk["score"],
+                "passkey_available":passkey_count>0,"sms_verified":sms_verified,
+                "sms_configured":bool(TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and TWILIO_FROM_NUMBER),
+                "message":"Из-за повышенного риска требуется дополнительное подтверждение."}, status=428)
+        log_giveaway_event(gid, "anti_twin_stepup_passed", json.dumps({"user_id":user.id,"risk_score":risk["score"]},ensure_ascii=False))
     if proof_status=="missing":
         log_giveaway_event(gid,"anti_twin_proof_missing",json.dumps({"user_id":user.id},ensure_ascii=False))
     # На BotHost приложение может находиться за reverse proxy; X-Real-IP задаётся прокси.
@@ -857,6 +1145,14 @@ async def start_webapp(bot):
     app.router.add_get("/", web_dashboard)
     app.router.add_get("/health", web_health)
     app.router.add_get("/api/me", web_me)
+    app.router.add_get("/api/security/status", web_security_status)
+    app.router.add_post("/api/security/passkey/register/options", web_passkey_register_options)
+    app.router.add_post("/api/security/passkey/register/verify", web_passkey_register_verify)
+    app.router.add_post("/api/security/passkey/auth/options", web_passkey_auth_options)
+    app.router.add_post("/api/security/passkey/auth/verify", web_passkey_auth_verify)
+    app.router.add_post("/api/security/sms/send", web_sms_send)
+    app.router.add_post("/api/security/sms/resend", web_sms_resend)
+    app.router.add_post("/api/security/sms/verify", web_sms_verify)
     app.router.add_route("*", "/api/anti-twin/global-blacklist", web_global_blacklist)
     app.router.add_post("/api/join", web_join)
     app.router.add_get("/api/giveaways", web_giveaways)
@@ -1028,6 +1324,30 @@ CREATE TABLE IF NOT EXISTS anti_twin_global_identifier_blacklist (
  created_by INTEGER NOT NULL, created_at INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_global_blacklist_active ON anti_twin_global_blacklist(active,user_id);
+CREATE TABLE IF NOT EXISTS anti_twin_passkeys (
+ credential_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, public_key TEXT NOT NULL,
+ sign_count INTEGER NOT NULL DEFAULT 0, transports_json TEXT DEFAULT '[]',
+ created_at INTEGER NOT NULL, last_used INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_anti_twin_passkeys_user ON anti_twin_passkeys(user_id);
+CREATE TABLE IF NOT EXISTS anti_twin_passkey_challenges (
+ user_id INTEGER NOT NULL, purpose TEXT NOT NULL, challenge TEXT NOT NULL,
+ expires_at INTEGER NOT NULL, PRIMARY KEY(user_id,purpose)
+);
+CREATE TABLE IF NOT EXISTS anti_twin_sms (
+ user_id INTEGER PRIMARY KEY, phone_ciphertext TEXT NOT NULL, phone_hash TEXT NOT NULL,
+ verified_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS anti_twin_sms_codes (
+ user_id INTEGER PRIMARY KEY, phone_ciphertext TEXT NOT NULL, phone_hash TEXT NOT NULL,
+ code_hash TEXT NOT NULL, expires_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+ created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS anti_twin_stepup_tokens (
+ token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL, method TEXT NOT NULL,
+ expires_at INTEGER NOT NULL, used_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_anti_twin_stepup_user ON anti_twin_stepup_tokens(user_id,expires_at);
 CREATE TABLE IF NOT EXISTS giveaway_uploads (
  id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL,
  image_data BLOB NOT NULL, filename TEXT NOT NULL, mime_type TEXT NOT NULL,
