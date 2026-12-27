@@ -1026,6 +1026,35 @@ def claim_device_for_join(gid: int, user_id: int, device_id: str | None,
     return None
 
 
+def backfill_legacy_device_registry():
+    """Переносит UUID из старых участий и отмен в постоянный HMAC-реестр."""
+    rows = db.execute(
+        """SELECT giveaway_id,user_id,device_id,joined_at AS seen_at FROM participants
+           WHERE COALESCE(device_id,'')!=''
+           UNION ALL
+           SELECT giveaway_id,user_id,device_id,withdrawn_at AS seen_at FROM participant_withdrawals
+           WHERE COALESCE(device_id,'')!=''"""
+    ).fetchall()
+    for row in rows:
+        digest = _anti_twin_identifier_hash(str(row["device_id"]))
+        seen = int(row["seen_at"] or now_ts())
+        db.execute(
+            "INSERT OR IGNORE INTO device_identifier_registry(identifier_hash,identifier_type,first_seen,last_seen,metadata_json) VALUES(?,?,?,?, '{}')",
+            (digest, "device_uuid", seen, seen)
+        )
+        db.execute(
+            "INSERT OR IGNORE INTO device_identifier_accounts(identifier_hash,user_id,first_seen,last_seen,last_giveaway_id) VALUES(?,?,?,?,?)",
+            (digest, int(row["user_id"]), seen, seen, int(row["giveaway_id"]))
+        )
+        db.execute(
+            "INSERT OR IGNORE INTO giveaway_device_claims(giveaway_id,identifier_hash,identifier_type,user_id,claimed_at) VALUES(?,?,?,?,?)",
+            (int(row["giveaway_id"]), digest, "device_uuid", int(row["user_id"]), seen)
+        )
+    db.commit()
+
+
+backfill_legacy_device_registry()
+
 
 def parse_channels(raw: str) -> list[str]:
     if not raw:
