@@ -124,6 +124,46 @@ async def miniapp_auth(request, handler):
 async def web_health(request):
     return web.json_response({"status": "ok", "app": "giveaway-miniapp"})
 
+async def web_join(request):
+    """Регистрация участника из Mini App с серверной проверкой Telegram и device UUID."""
+    import uuid
+    from types import SimpleNamespace
+
+    data = await request.json()
+    try:
+        gid = int(data.get("giveaway_id"))
+    except (TypeError, ValueError):
+        raise web.HTTPBadRequest(text="Некорректный номер конкурса")
+
+    raw_device = str(data.get("device_id") or "").strip().lower()
+    device_id = None
+    if raw_device:
+        try:
+            device_id = str(uuid.UUID(raw_device))
+        except (ValueError, AttributeError):
+            raise web.HTTPBadRequest(text="Некорректный идентификатор устройства")
+
+    user_data = request["tg_user"]
+    user = SimpleNamespace(
+        id=int(user_data["id"]),
+        full_name=" ".join(x for x in [user_data.get("first_name", ""), user_data.get("last_name", "")] if x).strip() or "Пользователь"
+    )
+    ip_address = request.remote
+    captured = {"message": "Не удалось зарегистрировать участие"}
+
+    async def capture_reply(message, keyboard=None, extra_data=None):
+        captured["message"] = str(message)
+
+    bot = request.app["bot"]
+    await process_join_user(bot, gid, user, capture_reply, ip_address=ip_address, device_id=device_id)
+    log_giveaway_event(gid, "web_join_attempt", json.dumps({
+        "user_id": user.id,
+        "device_id_present": bool(device_id),
+        "ip_present": bool(ip_address)
+    }, ensure_ascii=False))
+    return web.json_response({"ok": True, "message": captured["message"]})
+
+
 async def web_me(request):
     u = request["tg_user"]
     return web.json_response({"ok": True, "user": {"id": int(u["id"]), "name": " ".join(x for x in [u.get("first_name",""), u.get("last_name","")] if x).strip() or "Пользователь", "username": u.get("username")}})
@@ -713,6 +753,7 @@ async def start_webapp(bot):
     app.router.add_get("/", web_dashboard)
     app.router.add_get("/health", web_health)
     app.router.add_get("/api/me", web_me)
+    app.router.add_post("/api/join", web_join)
     app.router.add_get("/api/giveaways", web_giveaways)
     app.router.add_get("/api/giveaways/{gid}/participants", web_giveaway_participants)
     app.router.add_post("/api/giveaways/{gid}/participants/{user_id}/exclude", web_participant_exclude)
@@ -2011,6 +2052,16 @@ async def start(m: Message, bot: Bot, state: FSMContext):
         try:
             payload = parts[1].split("_")
             gid = int(payload[1])
+            ga = get_ga(gid)
+            if not ga or ga.get("status") != "active":
+                return await m.answer("⛔ Этот конкурс уже завершён или недоступен.")
+            if WEBAPP_URL:
+                from aiogram.types import WebAppInfo
+                join_url = WEBAPP_URL + ("&" if "?" in WEBAPP_URL else "?") + f"join={gid}"
+                join_kb = InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(text="📱 Открыть участие", web_app=WebAppInfo(url=join_url))
+                ]])
+                return await m.answer("Для регистрации в конкурсе откройте защищённую форму участия:", reply_markup=join_kb)
             async def reply(msg: str, kb_markup):
                 await m.answer(msg, reply_markup=kb_markup)
             return await process_join_user(bot, gid, m.from_user, reply)
