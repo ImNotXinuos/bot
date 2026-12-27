@@ -110,7 +110,7 @@ class AntiTwinSecurityTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_registration_cannot_take_over_existing_credential(self):
         owner_uid, attacker_uid = 111, 222
-        credential_id = "already-owned-credential"
+        credential_id = b64u(b"already-owned-credential")
         bot.db.execute(
             "INSERT INTO anti_twin_passkeys(credential_id,user_id,public_key,sign_count,transports_json,created_at,last_used) "
             "VALUES(?,?,?,?,?,?,NULL)",
@@ -124,7 +124,7 @@ class AntiTwinSecurityTests(unittest.IsolatedAsyncioTestCase):
 
         fake_webauthn = types.ModuleType("webauthn")
         fake_webauthn.verify_registration_response = lambda **kwargs: SimpleNamespace(
-            credential_id=credential_id.encode(),
+            credential_id=b"already-owned-credential",
             credential_public_key=b"attacker-key",
             sign_count=0,
         )
