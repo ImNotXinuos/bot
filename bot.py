@@ -1,6 +1,7 @@
 import urllib.parse
 import hmac
 import hashlib
+import base64
 import json
 # -*- coding: utf-8 -*-
 """
@@ -165,6 +166,13 @@ async def web_join(request):
         id=int(user_data["id"]),
         full_name=" ".join(x for x in [user_data.get("first_name", ""), user_data.get("last_name", "")] if x).strip() or "Пользователь"
     )
+    proof_ok, proof_status = verify_installation_proof(gid,user.id,device_id,installation_id,
+        data.get("installation_proof") if isinstance(data.get("installation_proof"),dict) else None)
+    if not proof_ok:
+        log_giveaway_event(gid,"anti_twin_proof_rejected",json.dumps({"user_id":user.id,"reason":proof_status},ensure_ascii=False))
+        raise web.HTTPBadRequest(text="Не удалось подтвердить ключ установки. Обновите приложение и попробуйте снова.")
+    if proof_status=="missing":
+        log_giveaway_event(gid,"anti_twin_proof_missing",json.dumps({"user_id":user.id},ensure_ascii=False))
     # На BotHost приложение может находиться за reverse proxy; X-Real-IP задаётся прокси.
     ip_address = (request.headers.get("X-Real-IP") or request.remote or "").strip() or None
     captured = {"message": "Не удалось зарегистрировать участие"}
@@ -236,7 +244,21 @@ async def web_device_review(request):
         "WHERE giveaway_id=? AND event_type IN ('anti_twin_blocked','anti_twin_rate_limited') ORDER BY id DESC LIMIT 100",
         (gid,)
     ).fetchall()
-    return web.json_response({"ok": True, "items": rows, "blocked_attempts": events})
+    account_risks=[]
+    for account_id in sorted({int(row["user_id"]) for row in rows}):
+        hashes=[x["identifier_hash"] for x in db.execute("SELECT identifier_hash FROM device_identifier_accounts WHERE user_id=?",(account_id,)).fetchall()]
+        linked=set()
+        if hashes:
+            marks=",".join("?" for _ in hashes)
+            linked={int(x["user_id"]) for x in db.execute(f"SELECT DISTINCT user_id FROM device_identifier_accounts WHERE identifier_hash IN ({marks})",hashes).fetchall()}
+        linked.discard(account_id)
+        edge_count=int(db.execute("SELECT COALESCE(SUM(occurrences),0) AS n FROM anti_twin_account_links WHERE source_user_id=?",(account_id,)).fetchone()["n"])
+        score=min(100,len(linked)*35+max(0,len(hashes)-1)*10+min(30,edge_count*5))
+        account_risks.append({"user_id":account_id,"risk_score":score,"linked_accounts":sorted(linked),"identifier_count":len(hashes),"confirmed_link_attempts":edge_count})
+    links=db.execute("""SELECT source_user_id,target_user_id,giveaway_id,identifier_type,first_seen,last_seen,occurrences
+        FROM anti_twin_account_links WHERE source_user_id IN (SELECT DISTINCT user_id FROM giveaway_device_claims WHERE giveaway_id=?)
+        OR target_user_id IN (SELECT DISTINCT user_id FROM giveaway_device_claims WHERE giveaway_id=?) ORDER BY last_seen DESC LIMIT 200""",(gid,gid)).fetchall()
+    return web.json_response({"ok":True,"items":rows,"blocked_attempts":events,"account_risks":account_risks,"account_links":links})
 
 
 async def web_participant_exclude(request):
@@ -899,6 +921,21 @@ CREATE TABLE IF NOT EXISTS device_identifier_accounts (
  last_giveaway_id INTEGER,
  PRIMARY KEY(identifier_hash, user_id)
 );
+CREATE TABLE IF NOT EXISTS anti_twin_account_links (
+ source_user_id INTEGER NOT NULL,target_user_id INTEGER NOT NULL,giveaway_id INTEGER NOT NULL,
+ identifier_type TEXT NOT NULL,first_seen INTEGER NOT NULL,last_seen INTEGER NOT NULL,
+ occurrences INTEGER NOT NULL DEFAULT 1,
+ PRIMARY KEY(source_user_id,target_user_id,giveaway_id,identifier_type)
+);
+CREATE INDEX IF NOT EXISTS idx_anti_twin_links_source ON anti_twin_account_links(source_user_id);
+CREATE INDEX IF NOT EXISTS idx_anti_twin_links_target ON anti_twin_account_links(target_user_id);
+CREATE TABLE IF NOT EXISTS installation_key_registry (
+ installation_hash TEXT NOT NULL,key_fingerprint TEXT NOT NULL,first_seen INTEGER NOT NULL,
+ last_seen INTEGER NOT NULL,last_user_id INTEGER,
+ PRIMARY KEY(installation_hash,key_fingerprint)
+);
+CREATE TABLE IF NOT EXISTS installation_key_nonces (nonce_hash TEXT PRIMARY KEY,expires_at INTEGER NOT NULL);
+
 CREATE INDEX IF NOT EXISTS idx_device_identifier_accounts_user
  ON device_identifier_accounts(user_id);
 CREATE TABLE IF NOT EXISTS anti_twin_rate_limits (
@@ -934,6 +971,51 @@ def fmt_ts(ts: int) -> str:
 def _anti_twin_identifier_hash(value: str) -> str:
     """HMAC-хеш идентификатора: исходные UUID не хранятся в глобальном реестре."""
     return hmac.new(ANTI_TWIN_SECRET.encode("utf-8"), value.encode("utf-8"), hashlib.sha256).hexdigest()
+
+def verify_installation_proof(gid: int, user_id: int, device_id: str | None,
+                              installation_id: str | None, proof: dict | None) -> tuple[bool, str]:
+    if not proof:
+        return True, "missing"
+    try:
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+        jwk=proof.get("public_key") or {}
+        if jwk.get("kty")!="EC" or jwk.get("crv")!="P-256": return False,"invalid_public_key"
+        def b64d(v):
+            v=str(v); return base64.urlsafe_b64decode(v+"="*(-len(v)%4))
+        xr,yr=b64d(jwk["x"]),b64d(jwk["y"])
+        if len(xr)!=32 or len(yr)!=32: return False,"invalid_public_key"
+        pub=ec.EllipticCurvePublicNumbers(int.from_bytes(xr,"big"),int.from_bytes(yr,"big"),ec.SECP256R1()).public_key()
+        raw=b64d(proof.get("signature",""))
+        if len(raw)!=64: return False,"invalid_signature"
+        signed_at=int(proof.get("signed_at") or 0); nonce=str(proof.get("nonce") or "")
+        if abs(now_ts()-signed_at)>300 or len(nonce)<20 or len(nonce)>128: return False,"expired_proof"
+        msg="|".join([str(gid),str(user_id),device_id or "",installation_id or "",str(signed_at),nonce]).encode()
+        der=encode_dss_signature(int.from_bytes(raw[:32],"big"),int.from_bytes(raw[32:],"big"))
+        pub.verify(der,msg,ec.ECDSA(hashes.SHA256()))
+        fp=hashlib.sha256(xr+yr).hexdigest()
+        if installation_id:
+            ih=_anti_twin_identifier_hash("installation:"+installation_id); stamp=now_ts()
+            db.execute("INSERT OR IGNORE INTO installation_key_registry(installation_hash,key_fingerprint,first_seen,last_seen,last_user_id) VALUES(?,?,?,?,?)",(ih,fp,stamp,stamp,user_id))
+            db.execute("UPDATE installation_key_registry SET last_seen=?,last_user_id=? WHERE installation_hash=? AND key_fingerprint=?",(stamp,user_id,ih,fp))
+        nh=_anti_twin_identifier_hash("nonce:"+nonce)
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            db.execute("DELETE FROM installation_key_nonces WHERE expires_at<?",(now_ts(),))
+            db.execute("INSERT INTO installation_key_nonces(nonce_hash,expires_at) VALUES(?,?)",(nh,now_ts()+600))
+            db.commit()
+        except sqlite3.IntegrityError:
+            db.rollback(); return False,"replayed_nonce"
+        except Exception:
+            db.rollback(); raise
+        return True,fp[:12]
+    except ImportError:
+        log.exception("cryptography dependency unavailable"); return False,"verifier_unavailable"
+    except Exception:
+        return False,"invalid_signature"
+
+
 
 
 def allow_registration_attempt(gid: int, device_id: str | None,
@@ -981,6 +1063,15 @@ def allow_registration_attempt(gid: int, device_id: str | None,
         raise
 
 
+def record_anti_twin_link(source_user_id: int,target_user_id: int,gid: int,identifier_type: str):
+    if not source_user_id or not target_user_id or source_user_id==target_user_id:return
+    stamp=now_ts()
+    db.execute("""INSERT INTO anti_twin_account_links(source_user_id,target_user_id,giveaway_id,identifier_type,first_seen,last_seen,occurrences)
+    VALUES(?,?,?,?,?,?,1) ON CONFLICT(source_user_id,target_user_id,giveaway_id,identifier_type)
+    DO UPDATE SET last_seen=excluded.last_seen,occurrences=anti_twin_account_links.occurrences+1""",
+    (source_user_id,target_user_id,gid,identifier_type,stamp,stamp))
+
+
 def claim_device_for_join(gid: int, user_id: int, device_id: str | None,
                           installation_id: str | None, ip_address: str | None,
                           metadata: dict | None = None):
@@ -1010,6 +1101,8 @@ def claim_device_for_join(gid: int, user_id: int, device_id: str | None,
             (gid, digest, user_id)
         ).fetchone()
         if conflict:
+            record_anti_twin_link(user_id,int(conflict["user_id"]),gid,kind)
+            record_anti_twin_link(int(conflict["user_id"]),user_id,gid,kind)
             return int(conflict["user_id"])
         if kind == "device_uuid":
             legacy = db.execute(
@@ -1018,6 +1111,8 @@ def claim_device_for_join(gid: int, user_id: int, device_id: str | None,
                 (gid, value, user_id, gid, value, user_id)
             ).fetchone()
             if legacy:
+                record_anti_twin_link(user_id,int(legacy["user_id"]),gid,"device_uuid")
+                record_anti_twin_link(int(legacy["user_id"]),user_id,gid,"device_uuid")
                 return int(legacy["user_id"])
 
     # IP используется только если оба устойчивых идентификатора недоступны.
@@ -1587,8 +1682,23 @@ async def finish_timed(bot: Bot, gid: int):
     ga = get_ga(gid)
     if not ga or ga["status"] != "active":
         return False
+    if CHECK_SUBSCRIPTION:
+        channels=list(dict.fromkeys([ga.get("channel_id") or DEFAULT_CHANNEL_ID]+parse_channels(ga.get("extra_channels") or "")))
+        checks=db.execute("SELECT user_id,device_id,ip_address FROM participants WHERE giveaway_id=?",(gid,)).fetchall()
+        removed=[]; uncertain=[]
+        for p in checks:
+            states=[await subscription_status_for_draw(bot,ch,int(p["user_id"])) for ch in channels]
+            if any(s is False for s in states):
+                uid=int(p["user_id"]);removed.append(uid)
+                db.execute("INSERT OR REPLACE INTO participant_withdrawals(giveaway_id,user_id,device_id,ip_address,withdrawn_at) VALUES(?,?,?,?,?)",
+                    (gid,uid,p.get("device_id") or "",p.get("ip_address") or "",now_ts()))
+                db.execute("DELETE FROM participants WHERE giveaway_id=? AND user_id=?",(gid,uid))
+            elif any(s is None for s in states):uncertain.append(int(p["user_id"]))
+        if removed:
+            db.commit();log_giveaway_event(gid,"subscription_recheck_removed",json.dumps({"user_ids":removed,"count":len(removed)},ensure_ascii=False))
+        if uncertain:log_giveaway_event(gid,"subscription_recheck_uncertain",json.dumps({"user_ids":uncertain,"count":len(uncertain)},ensure_ascii=False))
     users = db.execute("SELECT user_id FROM participants WHERE giveaway_id=?", (gid,)).fetchall()
-    # У всех участников одинаковый шанс на победу.
+    # У всех оставшихся участников одинаковый шанс на победу.
     pool = [row["user_id"] for row in users]
     chosen = audited_draw(gid, pool, ga["winners_cnt"], "initial")
 
@@ -1999,6 +2109,16 @@ async def expire_winner_claims(bot: Bot):
 
 
 quick_lock = asyncio.Lock()
+
+
+async def subscription_status_for_draw(bot: Bot,channel_id: str,user_id: int):
+    try:
+        m=await bot.get_chat_member(channel_id,user_id)
+        if m.status in (ChatMemberStatus.MEMBER,ChatMemberStatus.ADMINISTRATOR,ChatMemberStatus.CREATOR):return True
+        if m.status==ChatMemberStatus.RESTRICTED:return bool(getattr(m,"is_member",False))
+        return False
+    except Exception as exc:
+        log.warning("Subscription recheck failed user=%s channel=%s: %s",user_id,channel_id,exc);return None
 
 
 async def is_subscribed(bot: Bot, channel_id: str, user_id: int) -> bool:
