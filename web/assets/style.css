@@ -1,9 +1,9 @@
 :root{
  color-scheme:dark;
- --bg:#0b0d12;--surface:#12161f;--surface-2:#171d28;--surface-3:#1d2633;
- --line:#283242;--line-soft:#202a38;--text:#f2f5fa;--muted:#929daf;
- --accent:#68a8ff;--accent-strong:#3d8cff;--accent-soft:#172b46;
- --danger:#ff7885;--success:#63d6b0;
+ --bg:#0b1018;--surface:#141d29;--surface-2:#1a2634;--surface-3:#223246;
+ --line:#2d4055;--line-soft:#223246;--text:#f2f6fc;--muted:#9aaabd;
+ --accent:#79c7d8;--accent-strong:#43a8bd;--accent-soft:#173640;
+ --danger:#ef8290;--success:#6bd3ad;
  font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
  background:var(--bg);color:var(--text)
 }
@@ -334,49 +334,68 @@ dialog::backdrop{animation:backdropEnter .25s ease both}
 }
 
 
-/* Welcome panel + one-tap seasonal theme */
-.welcome{position:relative;display:flex;align-items:center;justify-content:space-between;gap:18px;margin:12px 0 25px;padding:27px 29px;border:1px solid #29384b;border-radius:22px;background:linear-gradient(112deg,#141c29 0%,#111722 65%,#151e2b 100%);box-shadow:0 18px 48px #0003;overflow:hidden}
-.welcome:after{content:"";position:absolute;right:13%;top:-90px;width:210px;height:210px;border:1px solid #ffffff0b;border-radius:50%;box-shadow:0 0 0 25px #ffffff05,0 0 0 52px #ffffff03;pointer-events:none}
-.welcome-copy{position:relative;z-index:1;min-width:0}
-.welcome h1{font-size:clamp(27px,4.5vw,39px)}
-.theme-toggle{position:relative;z-index:2;display:flex;align-items:center;gap:9px;flex:none;padding:9px 12px;border:1px solid #34445a;border-radius:13px;background:#0e1520;color:#cbd8e9;font-size:11px;font-weight:650;transition:background .25s,border-color .25s,box-shadow .25s}
-.theme-toggle:hover{background:#1b2939;border-color:#58708c}
-.theme-toggle-icon{display:grid;place-items:center;width:25px;height:25px;border-radius:8px;background:#1a2a3c;color:#a8cfff;font-size:15px}
-.theme-toggle-state{padding:4px 6px;border-radius:7px;background:#202a38;color:#8f9db0;font-size:9px}
-body.theme-newyear{--bg:#08110f;--surface:#101b18;--surface-2:#17251f;--surface-3:#20332a;--line:#294237;--line-soft:#20372d;--text:#f7f3e8;--muted:#a9b8aa;--accent:#d9b66f;--accent-strong:#b88b43;--accent-soft:#382f1e;--danger:#ed8790;--success:#86d6aa;background-color:#08110f}
-body.theme-newyear{background-image:radial-gradient(ellipse at 12% 0%,#244b37 0,transparent 35%),radial-gradient(ellipse at 90% 10%,#5b4022 0,transparent 27%),linear-gradient(180deg,#091410,#080e0d 75%)}
-body.theme-newyear:before,body.theme-newyear:after{content:"";position:fixed;inset:-10vh 0 0;z-index:0;pointer-events:none;background-image:radial-gradient(2px 2px at 8% 18%,#fff9 98%,transparent),radial-gradient(1.5px 1.5px at 23% 67%,#e7f5e9bb 98%,transparent),radial-gradient(2px 2px at 48% 32%,#fff8 98%,transparent),radial-gradient(1px 1px at 71% 76%,#fff9 98%,transparent),radial-gradient(2px 2px at 89% 43%,#fff8 98%,transparent);background-size:310px 280px;animation:ny-snow-drift 19s linear infinite}
+
+/* Refined theme system: cool graphite default + unmistakable classic Christmas. */
+:root{--accent:#79c7d8;--accent-strong:#43a8bd;--accent-soft:#173640}
+body{background:radial-gradient(ellipse at 50% -25%,#20394d 0,transparent 48%),linear-gradient(180deg,#0b111a,#0b1018 70%);background-attachment:fixed}
+.welcome{border-color:#30465b;background:linear-gradient(112deg,#172536 0%,#14202d 62%,#192b38 100%);box-shadow:0 18px 48px #0005}
+.welcome:after{border-color:#8dd9e20d;box-shadow:0 0 0 25px #8dd9e208,0 0 0 52px #8dd9e205}
+.welcome h1 span{color:#8ed8e5}
+.eyebrow{color:#8fa9bd}
+.main-tabs,.create-tabs{background:#101a26;border-color:#26394c}
+.tab.active,.subtab.active{background:linear-gradient(135deg,#203b4b,#1a3040);border-color:#3a6275;color:#f2fbff}
+.tab-create{color:#8ed8e5}
+.giveaway-card{background:linear-gradient(155deg,#192636,#111a26 78%);border-color:#2b4054;box-shadow:0 14px 34px #0005}
+.giveaway-card:hover{border-color:#4b8292}
+.giveaway-cover{background:radial-gradient(ellipse at 78% 18%,#386b7b 0,transparent 48%),linear-gradient(135deg,#244657,#172b3b 62%,#24384a)}
+.giveaway-channel{color:#8ed8e5}
+.giveaway-stats>div,.giveaway-stats>div:last-child{background:#111c28;border-color:#2a3e52}
+.giveaway-card .actions button{background:#1b2b3b;border-color:#344d63;color:#e4f2f8}
+.giveaway-card .actions button:hover{background:#254154;border-color:#568397}
+.giveaway-card .actions button.primary,.create-box .primary{background:linear-gradient(135deg,#72c8d6,#459fb4);border-color:#59b7c8;color:#07171d}
+.section-head>button,button{border-color:#354b60}
+.create-box,.item,.block-section{background:linear-gradient(155deg,#182535,#121c28);border-color:#2b4054}
+.create-box input,.create-box textarea,.create-box select,.editor-form textarea,.editor-form input,.block-section input,.block-section select{background:#0e1823;border-color:#344b60}
+.theme-toggle{gap:9px;padding:8px 11px;border:1px solid #3b6474;border-radius:12px;background:linear-gradient(135deg,#1d3b49,#172d3a);color:#d8f4f7;box-shadow:inset 0 1px #ffffff0b,0 5px 16px #0002}
+.theme-toggle:hover{background:linear-gradient(135deg,#285568,#1d3d4d);border-color:#69aebe;box-shadow:0 0 0 3px #69c5d51c}
+.theme-toggle-icon{background:linear-gradient(145deg,#2c5b6b,#1a3b49);color:#a7edf2}
+.theme-toggle-state{background:#285263;color:#c5f3f5}
+body.theme-newyear{
+ --bg:#09140f;--surface:#142219;--surface-2:#1b2c20;--surface-3:#263c2b;
+ --line:#405b42;--line-soft:#2b4431;--text:#fff8e9;--muted:#c0c6ae;
+ --accent:#e7bd72;--accent-strong:#c58d43;--accent-soft:#49351e;
+ --danger:#ef8790;--success:#a3d69a;
+ background-color:#09140f;
+ background-image:radial-gradient(ellipse at 10% 0%,#1d5636 0,transparent 37%),radial-gradient(ellipse at 92% 8%,#7b2830 0,transparent 30%),linear-gradient(180deg,#0b1911,#10150f 72%);
+ background-attachment:fixed
+}
+body.theme-newyear:before,body.theme-newyear:after{content:"";position:fixed;inset:-8vh 0 0;z-index:0;pointer-events:none;background-image:radial-gradient(2px 2px at 8% 18%,#fffde8d9 98%,transparent),radial-gradient(1.5px 1.5px at 23% 67%,#fff8e9c9 98%,transparent),radial-gradient(2px 2px at 48% 32%,#fffde8d9 98%,transparent),radial-gradient(1px 1px at 71% 76%,#fff8e9c9 98%,transparent),radial-gradient(2px 2px at 89% 43%,#fffde8d9 98%,transparent);background-size:310px 280px;animation:ny-snow-drift 19s linear infinite}
 body.theme-newyear:after{opacity:.42;background-size:470px 390px;background-position:80px 110px;animation-duration:29s}
 @keyframes ny-snow-drift{from{transform:translateY(-3vh)}to{transform:translateY(12vh)}}
 body.theme-newyear .shell{position:relative;z-index:1}
-body.theme-newyear .welcome{border-color:#5a4930;background:linear-gradient(112deg,#14251d 0%,#17271e 58%,#30271a 100%);box-shadow:0 18px 50px #0005, inset 0 1px #ffffff0b}
-body.theme-newyear .welcome:before{content:"✦  ✧  ✦";position:absolute;right:25px;top:17px;color:#d9bd7d55;font-size:17px;letter-spacing:13px;pointer-events:none}
-body.theme-newyear .welcome h1 span{color:#e3c47f}
-body.theme-newyear .welcome .eyebrow{color:#c6a86a}
-body.theme-newyear .theme-toggle{border-color:#655337;background:#1b2b21;color:#f1e6ce;box-shadow:0 4px 16px #0002}
-body.theme-newyear .theme-toggle:hover{background:#263b2b;border-color:#b08b50}
-body.theme-newyear .theme-toggle-icon{background:#35452c;color:#f0d58f}
-body.theme-newyear .theme-toggle-state{background:#57462b;color:#f3d99b}
-body.theme-newyear .main-tabs,body.theme-newyear .create-tabs{background:#101b16;border-color:#2b4436}
-body.theme-newyear .tab.active,body.theme-newyear .subtab.active{background:#253d2e;border-color:#496b4f;color:#f5f0e2}
-body.theme-newyear .tab-create{color:#e1c17d}
-body.theme-newyear .section-head>button{background:#17251d;border-color:#3a5542;color:#e8e4d7}
-body.theme-newyear .giveaway-card,body.theme-newyear .block-section{border-color:#344b3b;background:linear-gradient(155deg,#17271f,#101a16 78%);box-shadow:0 14px 34px #0004}
-body.theme-newyear .giveaway-card:hover{border-color:#a0834d;box-shadow:0 18px 42px #0006}
-body.theme-newyear .giveaway-cover{background:radial-gradient(ellipse at 78% 18%,#80633a 0,transparent 48%),linear-gradient(135deg,#254532,#17291f 62%,#44331f)}
-body.theme-newyear .giveaway-channel{color:#d8bc7d}
-body.theme-newyear .giveaway-stats>div,body.theme-newyear .giveaway-stats>div:last-child{border-color:#2e4537;background:#0d1712}
-body.theme-newyear .giveaway-card .actions{border-color:#304638}
-body.theme-newyear .giveaway-card .actions button{border-color:#3e5947;background:#1b3024;color:#e8ecdf}
-body.theme-newyear .giveaway-card .actions button:hover{background:#294432;border-color:#648052}
-body.theme-newyear .giveaway-card .actions button.primary,body.theme-newyear .create-box .primary{border-color:#b88b43;background:linear-gradient(135deg,#d2b16b,#a77b38);color:#17140d}
-body.theme-newyear .giveaway-card .actions button.primary:hover,body.theme-newyear .create-box .primary:hover{background:#e2c47f}
-body.theme-newyear .status{border-color:#42654a;background:#1d3b29;color:#a8e0b0}
-body.theme-newyear .giveaway-card .status.finished{border-color:#5a5039;background:#332d20;color:#dfc98e}
-body.theme-newyear .create-box,body.theme-newyear .item{border-color:#344b3b;background:#121e18}
-body.theme-newyear .create-box input,body.theme-newyear .create-box textarea,body.theme-newyear .create-box select,body.theme-newyear .editor-form textarea,body.theme-newyear .editor-form input,body.theme-newyear .block-section input,body.theme-newyear .block-section select{border-color:#3a5443;background:#0b1510;color:#f3f0e6}
-body.theme-newyear dialog{border-color:#5a4930;background:#142019;color:#f7f3e8}
-body.theme-newyear .contact-link{border-color:#6b5836;background:#2c2a1c;color:#e7cf91}
-body.theme-newyear .giveaway-cover:before{color:#ffffff19}
-@media(max-width:680px){.welcome{align-items:flex-start;flex-direction:column;padding:23px 20px;gap:17px}.theme-toggle{align-self:flex-start}.welcome:after{right:-55px}}
-@media(prefers-reduced-motion:reduce){body.theme-newyear:before,body.theme-newyear:after{animation:none}}
+body.theme-newyear .welcome{border-color:#80613a;background:linear-gradient(112deg,#173b29 0%,#193321 52%,#54262b 100%);box-shadow:0 18px 50px #0007}
+body.theme-newyear .welcome:after{border-color:#f5d58c35;box-shadow:0 0 0 25px #f5d58c0c,0 0 0 52px #f5d58c08}
+body.theme-newyear .eyebrow{color:#e0c58e}
+body.theme-newyear .welcome h1 span{color:#f2cc7d}
+body.theme-newyear .main-tabs,body.theme-newyear .create-tabs{background:#142219;border-color:#3a543b}
+body.theme-newyear .tab.active,body.theme-newyear .subtab.active{background:linear-gradient(135deg,#315b3c,#69343a);border-color:#a17b49;color:#fff8e9}
+body.theme-newyear .tab-create{color:#f0cb82}
+body.theme-newyear .giveaway-card,body.theme-newyear .block-section{background:linear-gradient(155deg,#1b3324,#121e17 78%);border-color:#3d5a40}
+body.theme-newyear .giveaway-card:hover{border-color:#bd9857}
+body.theme-newyear .giveaway-cover{background:radial-gradient(ellipse at 78% 18%,#8a4b36 0,transparent 48%),linear-gradient(135deg,#1c5838,#173323 58%,#713238)}
+body.theme-newyear .giveaway-cover:before{content:"MERRY CHRISTMAS";color:#fff5d51c;font-size:23px}
+body.theme-newyear .giveaway-number{border-color:#e8c77a55;background:#172a1ddc;color:#fff2cf}
+body.theme-newyear .giveaway-channel{color:#e7c77f}
+body.theme-newyear .giveaway-stats>div,body.theme-newyear .giveaway-stats>div:last-child{background:#101c14;border-color:#344d36}
+body.theme-newyear .giveaway-card .actions{border-color:#344d36}
+body.theme-newyear .giveaway-card .actions button{background:#263e2b;border-color:#506947;color:#fff3d8}
+body.theme-newyear .giveaway-card .actions button:hover{background:#34553a;border-color:#a17b49}
+body.theme-newyear .giveaway-card .actions button.primary,body.theme-newyear .create-box .primary{background:linear-gradient(135deg,#e9ca82,#c58c48);border-color:#f0d99c;color:#2b1d0e}
+body.theme-newyear .section-head>button,body.theme-newyear button{border-color:#526746}
+body.theme-newyear .create-box,body.theme-newyear .item{background:linear-gradient(155deg,#1b3324,#132119);border-color:#3d5a40}
+body.theme-newyear .create-box input,body.theme-newyear .create-box textarea,body.theme-newyear .create-box select,body.theme-newyear .editor-form textarea,body.theme-newyear .editor-form input,body.theme-newyear .block-section input,body.theme-newyear .block-section select{background:#0d1911;border-color:#496044;color:#fff8e9}
+body.theme-newyear .theme-toggle{border-color:#a17b49;background:linear-gradient(120deg,#1d5a38 0%,#24502f 48%,#742f35 100%);color:#fff5d9;box-shadow:inset 0 1px #ffffff20,0 5px 18px #0003}
+body.theme-newyear .theme-toggle:hover{border-color:#f0d28b;background:linear-gradient(120deg,#286d45,#8a3c40);box-shadow:0 0 0 3px #e8c77a24}
+body.theme-newyear .theme-toggle-icon{background:linear-gradient(145deg,#e8c77a,#bd8747);color:#4b2c16}
+body.theme-newyear .theme-toggle-state{background:#8c343b;color:#fff0d4}
+@media(max-width:680px){.welcome{padding:22px 18px;align-items:flex-start;flex-direction:column}.theme-toggle{align-self:flex-start}}
