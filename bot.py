@@ -1254,6 +1254,8 @@ async def web_create_giveaway(request):
             bot_member = await bot.get_chat_member(target_channel, (await bot.get_me()).id)
             if bot_member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR) or not getattr(bot_member, "can_post_messages", False):
                 raise web.HTTPBadRequest(text=f"Добавьте бота администратором канала {target_channel} с правом публикации")
+            channel_chat = await bot.get_chat(target_channel)
+            save_user_channel(uid, channel_chat)
         except web.HTTPException:
             raise
         except Exception:
