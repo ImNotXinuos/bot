@@ -240,25 +240,43 @@ async def web_passkey_register_verify(request):
         from webauthn import verify_registration_response
     except ImportError:
         raise web.HTTPServiceUnavailable(text="Passkey-модуль не установлен.")
-    challenge = db.execute("SELECT challenge FROM anti_twin_passkey_challenges WHERE user_id=? AND purpose='register' AND expires_at>?",
-                           (uid, now_ts())).fetchone()
-    if not challenge:
-        raise web.HTTPBadRequest(text="Срок регистрации Passkey истёк. Повторите попытку.")
     credential = await request.json()
+    if not isinstance(credential, dict) or not isinstance(credential.get("response"), dict):
+        raise web.HTTPBadRequest(text="Некорректный ответ Passkey.")
+    db.execute("BEGIN IMMEDIATE")
     try:
-        verified = verify_registration_response(
-            credential=credential, expected_challenge=_b64url_decode(challenge["challenge"]),
-            expected_rp_id=rp_id, expected_origin=origin, require_user_verification=True
-        )
-    except Exception as exc:
-        log.warning("Passkey registration rejected for user %s: %s", uid, type(exc).__name__)
-        raise web.HTTPBadRequest(text="Passkey не прошёл проверку. Попробуйте ещё раз.")
-    credential_id = _b64url_encode(verified.credential_id)
-    db.execute("INSERT OR REPLACE INTO anti_twin_passkeys(credential_id,user_id,public_key,sign_count,transports_json,created_at,last_used) VALUES(?,?,?,?,?,?,NULL)",
-               (credential_id, uid, _b64url_encode(verified.credential_public_key), int(verified.sign_count),
-                json.dumps(credential.get("response", {}).get("transports", [])), now_ts()))
-    db.execute("DELETE FROM anti_twin_passkey_challenges WHERE user_id=? AND purpose='register'", (uid,))
-    db.commit()
+        challenge = db.execute(
+            "SELECT challenge FROM anti_twin_passkey_challenges WHERE user_id=? AND purpose='register' AND expires_at>?",
+            (uid, now_ts())
+        ).fetchone()
+        if not challenge:
+            db.rollback()
+            raise web.HTTPBadRequest(text="Срок регистрации Passkey истёк или запрос уже использован.")
+        try:
+            verified = verify_registration_response(
+                credential=credential, expected_challenge=_b64url_decode(challenge["challenge"]),
+                expected_rp_id=rp_id, expected_origin=origin, require_user_verification=True
+            )
+        except Exception as exc:
+            db.rollback()
+            log.warning("Passkey registration rejected for user %s: %s", uid, type(exc).__name__)
+            raise web.HTTPBadRequest(text="Passkey не прошёл проверку. Повторите попытку.")
+        credential_id = _b64url_encode(verified.credential_id)
+        try:
+            # Credential ID глобально уникален: нельзя перезаписывать ключ другого Telegram-аккаунта.
+            db.execute("INSERT INTO anti_twin_passkeys(credential_id,user_id,public_key,sign_count,transports_json,created_at,last_used) VALUES(?,?,?,?,?,?,NULL)",
+                       (credential_id, uid, _b64url_encode(verified.credential_public_key), int(verified.sign_count),
+                        json.dumps(credential["response"].get("transports", [])), now_ts()))
+        except sqlite3.IntegrityError:
+            db.rollback()
+            raise web.HTTPConflict(text="Этот Passkey уже привязан к другому аккаунту.")
+        db.execute("DELETE FROM anti_twin_passkey_challenges WHERE user_id=? AND purpose='register'", (uid,))
+        db.commit()
+    except web.HTTPException:
+        raise
+    except Exception:
+        db.rollback()
+        raise
     return web.json_response({"ok": True, "message": "Passkey добавлен. Теперь его можно использовать для подтверждения подозрительных входов."})
 
 
@@ -295,30 +313,51 @@ async def web_passkey_auth_verify(request):
         from webauthn import verify_authentication_response
     except ImportError:
         raise web.HTTPServiceUnavailable(text="Passkey-модуль не установлен.")
-    challenge = db.execute("SELECT challenge FROM anti_twin_passkey_challenges WHERE user_id=? AND purpose='authenticate' AND expires_at>?",
-                           (uid, now_ts())).fetchone()
-    if not challenge:
-        raise web.HTTPBadRequest(text="Срок проверки Passkey истёк. Повторите попытку.")
     credential = await request.json()
+    if not isinstance(credential, dict):
+        raise web.HTTPBadRequest(text="Некорректный ответ Passkey.")
     credential_id = str(credential.get("id") or credential.get("rawId") or "")
-    row = db.execute("SELECT * FROM anti_twin_passkeys WHERE credential_id=? AND user_id=?", (credential_id, uid)).fetchone()
-    if not row:
-        raise web.HTTPForbidden(text="Этот Passkey не принадлежит аккаунту.")
+    if not credential_id:
+        raise web.HTTPBadRequest(text="В ответе Passkey отсутствует идентификатор ключа.")
+    db.execute("BEGIN IMMEDIATE")
     try:
-        verified = verify_authentication_response(
-            credential=credential, expected_challenge=_b64url_decode(challenge["challenge"]),
-            expected_rp_id=rp_id, expected_origin=origin,
-            credential_public_key=_b64url_decode(row["public_key"]),
-            credential_current_sign_count=int(row["sign_count"]), require_user_verification=True
-        )
-    except Exception as exc:
-        log.warning("Passkey authentication rejected for user %s: %s", uid, type(exc).__name__)
-        raise web.HTTPForbidden(text="Passkey не прошёл проверку.")
-    db.execute("UPDATE anti_twin_passkeys SET sign_count=?,last_used=? WHERE credential_id=?",
-               (int(verified.new_sign_count), now_ts(), credential_id))
-    db.execute("DELETE FROM anti_twin_passkey_challenges WHERE user_id=? AND purpose='authenticate'", (uid,))
-    token = _stepup_issue(uid, "passkey")
-    db.commit()
+        challenge = db.execute(
+            "SELECT challenge FROM anti_twin_passkey_challenges WHERE user_id=? AND purpose='authenticate' AND expires_at>?",
+            (uid, now_ts())
+        ).fetchone()
+        if not challenge:
+            db.rollback()
+            raise web.HTTPBadRequest(text="Срок проверки Passkey истёк или запрос уже использован.")
+        row = db.execute("SELECT * FROM anti_twin_passkeys WHERE credential_id=? AND user_id=?",
+                         (credential_id, uid)).fetchone()
+        if not row:
+            db.rollback()
+            raise web.HTTPForbidden(text="Этот Passkey не принадлежит аккаунту.")
+        try:
+            verified = verify_authentication_response(
+                credential=credential, expected_challenge=_b64url_decode(challenge["challenge"]),
+                expected_rp_id=rp_id, expected_origin=origin,
+                credential_public_key=_b64url_decode(row["public_key"]),
+                credential_current_sign_count=int(row["sign_count"]), require_user_verification=True
+            )
+        except Exception as exc:
+            db.rollback()
+            log.warning("Passkey authentication rejected for user %s: %s", uid, type(exc).__name__)
+            raise web.HTTPForbidden(text="Passkey не прошёл проверку.")
+        stamp = now_ts()
+        db.execute("UPDATE anti_twin_passkeys SET sign_count=?,last_used=? WHERE credential_id=? AND user_id=?",
+                   (int(verified.new_sign_count), stamp, credential_id, uid))
+        db.execute("DELETE FROM anti_twin_passkey_challenges WHERE user_id=? AND purpose='authenticate'", (uid,))
+        token = secrets.token_urlsafe(32)
+        token_hash = _anti_twin_identifier_hash("stepup:" + token)
+        db.execute("INSERT INTO anti_twin_stepup_tokens(token_hash,user_id,method,expires_at,used_at) VALUES(?,?,?,?,NULL)",
+                   (token_hash, uid, "passkey", stamp + 300))
+        db.commit()
+    except web.HTTPException:
+        raise
+    except Exception:
+        db.rollback()
+        raise
     return web.json_response({"ok": True, "step_up_token": token, "method": "passkey"})
 
 
