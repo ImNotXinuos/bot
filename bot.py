@@ -255,8 +255,9 @@ async def web_device_review(request):
             linked={int(x["user_id"]) for x in db.execute(f"SELECT DISTINCT user_id FROM device_identifier_accounts WHERE identifier_hash IN ({marks})",hashes).fetchall()}
         linked.discard(account_id)
         edge_count=int(db.execute("SELECT COALESCE(SUM(occurrences),0) AS n FROM anti_twin_account_links WHERE source_user_id=?",(account_id,)).fetchone()["n"])
-        score=min(100,len(linked)*35+max(0,len(hashes)-1)*10+min(30,edge_count*5))
-        account_risks.append({"user_id":account_id,"risk_score":score,"linked_accounts":sorted(linked),"identifier_count":len(hashes),"confirmed_link_attempts":edge_count})
+        key_versions=max([int(x.get("key_versions") or 0) for x in rows if int(x["user_id"])==account_id] or [0])
+        score=min(100,len(linked)*35+max(0,len(hashes)-1)*10+min(30,edge_count*5)+(15 if key_versions>1 else 0))
+        account_risks.append({"user_id":account_id,"risk_score":score,"linked_accounts":sorted(linked),"identifier_count":len(hashes),"confirmed_link_attempts":edge_count,"installation_key_versions":key_versions})
     links=db.execute("""SELECT source_user_id,target_user_id,giveaway_id,identifier_type,first_seen,last_seen,occurrences
         FROM anti_twin_account_links WHERE source_user_id IN (SELECT DISTINCT user_id FROM giveaway_device_claims WHERE giveaway_id=?)
         OR target_user_id IN (SELECT DISTINCT user_id FROM giveaway_device_claims WHERE giveaway_id=?) ORDER BY last_seen DESC LIMIT 200""",(gid,gid)).fetchall()
