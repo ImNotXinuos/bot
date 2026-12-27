@@ -367,7 +367,18 @@ async def web_global_blacklist(request):
     if request.method == "GET":
         users = db.execute("SELECT user_id,reason,created_by,created_at,active FROM anti_twin_global_blacklist ORDER BY created_at DESC LIMIT 500").fetchall()
         identifiers = db.execute("SELECT identifier_type,substr(identifier_hash,1,12) AS fingerprint,reason,created_by,created_at,active FROM anti_twin_global_identifier_blacklist ORDER BY created_at DESC LIMIT 500").fetchall()
-        return web.json_response({"ok":True,"users":users,"identifiers":identifiers})
+        known_identifiers = db.execute("""
+            SELECT r.identifier_hash,r.identifier_type,
+                   substr(r.identifier_hash,1,12) AS fingerprint,
+                   r.last_seen,
+                   COUNT(DISTINCT a.user_id) AS account_count,
+                   GROUP_CONCAT(DISTINCT a.user_id) AS linked_user_ids
+            FROM device_identifier_registry r
+            LEFT JOIN device_identifier_accounts a ON a.identifier_hash=r.identifier_hash
+            GROUP BY r.identifier_hash,r.identifier_type,r.last_seen
+            ORDER BY r.last_seen DESC LIMIT 500
+        """).fetchall()
+        return web.json_response({"ok":True,"users":users,"identifiers":identifiers,"known_identifiers":known_identifiers})
     data = await request.json()
     action = str(data.get("action") or "")
     reason = str(data.get("reason") or "").strip()[:300]
@@ -402,6 +413,25 @@ async def web_global_blacklist(request):
         db.execute("""INSERT INTO anti_twin_global_identifier_blacklist(identifier_hash,identifier_type,reason,created_by,created_at,active)
                       VALUES(?,?,?,?,?,1) ON CONFLICT(identifier_hash) DO UPDATE SET reason=excluded.reason,
                       created_by=excluded.created_by,created_at=excluded.created_at,active=1""",
+                   (digest,kind,reason,OWNER_ID,now_ts()))
+        db.commit()
+        return web.json_response({"ok":True,"message":"Идентификатор добавлен в глобальный блок-лист"})
+    if action == "add_registered_identifier":
+        kind = str(data.get("identifier_type") or "")
+        digest = str(data.get("identifier_hash") or "").strip().lower()
+        if kind not in ("device_uuid","installation_id"):
+            raise web.HTTPBadRequest(text="Неизвестный тип идентификатора")
+        if len(reason) < 3:
+            raise web.HTTPBadRequest(text="Укажите причину (минимум 3 символа)")
+        registered = db.execute(
+            "SELECT identifier_type FROM device_identifier_registry WHERE identifier_hash=?",
+            (digest,)
+        ).fetchone()
+        if not registered or registered["identifier_type"] != kind:
+            raise web.HTTPBadRequest(text="Идентификатор не найден в реестре устройств")
+        db.execute("""INSERT INTO anti_twin_global_identifier_blacklist(identifier_hash,identifier_type,reason,created_by,created_at,active)
+                      VALUES(?,?,?,?,?,1) ON CONFLICT(identifier_hash) DO UPDATE SET identifier_type=excluded.identifier_type,
+                      reason=excluded.reason,created_by=excluded.created_by,created_at=excluded.created_at,active=1""",
                    (digest,kind,reason,OWNER_ID,now_ts()))
         db.commit()
         return web.json_response({"ok":True,"message":"Идентификатор добавлен в глобальный блок-лист"})
