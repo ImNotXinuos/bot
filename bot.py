@@ -126,6 +126,70 @@ async def miniapp_auth(request, handler):
 async def web_health(request):
     return web.json_response({"status": "ok", "app": "giveaway-miniapp"})
 
+async def web_global_blacklist(request):
+    if int(request["tg_user"]["id"]) != OWNER_ID:
+        raise web.HTTPForbidden(text="Доступ только владельцу бота")
+    if request.method == "GET":
+        users = db.execute("SELECT user_id,reason,created_by,created_at,active FROM anti_twin_global_blacklist ORDER BY created_at DESC LIMIT 500").fetchall()
+        identifiers = db.execute("SELECT identifier_type,substr(identifier_hash,1,12) AS fingerprint,reason,created_by,created_at,active FROM anti_twin_global_identifier_blacklist ORDER BY created_at DESC LIMIT 500").fetchall()
+        return web.json_response({"ok":True,"users":users,"identifiers":identifiers})
+    data = await request.json()
+    action = str(data.get("action") or "")
+    reason = str(data.get("reason") or "").strip()[:300]
+    if action == "add_user":
+        try: target = int(data.get("user_id"))
+        except (TypeError,ValueError): raise web.HTTPBadRequest(text="Некорректный Telegram ID")
+        if target <= 0 or target == OWNER_ID: raise web.HTTPBadRequest(text="Этот Telegram ID нельзя добавить в блок-лист")
+        if len(reason) < 3: raise web.HTTPBadRequest(text="Укажите причину (минимум 3 символа)")
+        db.execute("""INSERT INTO anti_twin_global_blacklist(user_id,reason,created_by,created_at,active)
+                      VALUES(?,?,?,?,1) ON CONFLICT(user_id) DO UPDATE SET reason=excluded.reason,
+                      created_by=excluded.created_by,created_at=excluded.created_at,active=1""",
+                   (target,reason,OWNER_ID,now_ts()))
+        db.commit()
+        log.info("Global anti-twin blacklist updated: user_id=%s by owner",target)
+        return web.json_response({"ok":True,"message":"Аккаунт добавлен в глобальный блок-лист"})
+    if action == "remove_user":
+        try: target = int(data.get("user_id"))
+        except (TypeError,ValueError): raise web.HTTPBadRequest(text="Некорректный Telegram ID")
+        db.execute("UPDATE anti_twin_global_blacklist SET active=0 WHERE user_id=?",(target,))
+        db.commit()
+        return web.json_response({"ok":True,"message":"Глобальная блокировка аккаунта снята"})
+    if action == "add_identifier":
+        kind = str(data.get("identifier_type") or "")
+        raw = str(data.get("identifier") or "").strip().lower()
+        if kind not in ("device_uuid","installation_id"): raise web.HTTPBadRequest(text="Неизвестный тип идентификатора")
+        if len(reason) < 3: raise web.HTTPBadRequest(text="Укажите причину (минимум 3 символа)")
+        try:
+            import uuid
+            raw = str(uuid.UUID(raw))
+        except (ValueError,AttributeError): raise web.HTTPBadRequest(text="Некорректный UUID")
+        prefix = "uuid:" if kind == "device_uuid" else "installation:"
+        digest = _anti_twin_identifier_hash(prefix + raw)
+        db.execute("""INSERT INTO anti_twin_global_identifier_blacklist(identifier_hash,identifier_type,reason,created_by,created_at,active)
+                      VALUES(?,?,?,?,?,1) ON CONFLICT(identifier_hash) DO UPDATE SET reason=excluded.reason,
+                      created_by=excluded.created_by,created_at=excluded.created_at,active=1""",
+                   (digest,kind,reason,OWNER_ID,now_ts()))
+        db.commit()
+        return web.json_response({"ok":True,"message":"Идентификатор добавлен в глобальный блок-лист"})
+    if action == "remove_identifier":
+        digest = str(data.get("identifier_hash") or "")
+        db.execute("UPDATE anti_twin_global_identifier_blacklist SET active=0 WHERE identifier_hash=?",(digest,))
+        db.commit()
+        return web.json_response({"ok":True,"message":"Блокировка идентификатора снята"})
+    raise web.HTTPBadRequest(text="Неизвестная операция")
+
+
+def global_blacklist_match(user_id: int, device_id: str | None, installation_id: str | None):
+    row = db.execute("SELECT reason FROM anti_twin_global_blacklist WHERE user_id=? AND active=1",(user_id,)).fetchone()
+    if row: return {"type":"account","reason":row["reason"]}
+    for kind, raw, prefix in (("device_uuid",device_id,"uuid:"),("installation_id",installation_id,"installation:")):
+        if raw:
+            digest = _anti_twin_identifier_hash(prefix + raw)
+            row = db.execute("SELECT reason FROM anti_twin_global_identifier_blacklist WHERE identifier_hash=? AND active=1",(digest,)).fetchone()
+            if row: return {"type":kind,"reason":row["reason"]}
+    return None
+
+
 async def web_join(request):
     """Регистрация участника из Mini App с серверной проверкой Telegram и device UUID."""
     import uuid
@@ -171,6 +235,12 @@ async def web_join(request):
     if not proof_ok:
         log_giveaway_event(gid,"anti_twin_proof_rejected",json.dumps({"user_id":user.id,"reason":proof_status},ensure_ascii=False))
         raise web.HTTPBadRequest(text="Не удалось подтвердить ключ установки. Обновите приложение и попробуйте снова.")
+    global_block = global_blacklist_match(user.id, device_id, installation_id)
+    if global_block:
+        log_giveaway_event(gid, "anti_twin_global_blacklist_blocked", json.dumps({
+            "user_id": user.id, "match_type": global_block["type"]
+        }, ensure_ascii=False))
+        raise web.HTTPForbidden(text="Участие недоступно: аккаунт или идентификатор установки находится в глобальном блок-листе.")
     if proof_status=="missing":
         log_giveaway_event(gid,"anti_twin_proof_missing",json.dumps({"user_id":user.id},ensure_ascii=False))
     # На BotHost приложение может находиться за reverse proxy; X-Real-IP задаётся прокси.
@@ -200,7 +270,7 @@ async def web_join(request):
 
 async def web_me(request):
     u = request["tg_user"]
-    return web.json_response({"ok": True, "user": {"id": int(u["id"]), "name": " ".join(x for x in [u.get("first_name",""), u.get("last_name","")] if x).strip() or "Пользователь", "username": u.get("username")}})
+    return web.json_response({"ok": True, "user": {"id": int(u["id"]), "name": " ".join(x for x in [u.get("first_name",""), u.get("last_name","")] if x).strip() or "Пользователь", "username": u.get("username"), "is_owner": int(u["id"]) == OWNER_ID}})
 
 async def web_giveaways(request):
     uid = int(request["tg_user"]["id"])
@@ -788,6 +858,7 @@ async def start_webapp(bot):
     app.router.add_get("/", web_dashboard)
     app.router.add_get("/health", web_health)
     app.router.add_get("/api/me", web_me)
+    app.router.add_route("*", "/api/anti-twin/global-blacklist", web_global_blacklist)
     app.router.add_post("/api/join", web_join)
     app.router.add_get("/api/giveaways", web_giveaways)
     app.router.add_get("/api/giveaways/{gid}/participants", web_giveaway_participants)
@@ -949,6 +1020,15 @@ CREATE TABLE IF NOT EXISTS anti_twin_rate_limits (
  last_attempt INTEGER NOT NULL,
  PRIMARY KEY(giveaway_id, identifier_hash)
 );
+CREATE TABLE IF NOT EXISTS anti_twin_global_blacklist (
+ user_id INTEGER PRIMARY KEY, reason TEXT NOT NULL, created_by INTEGER NOT NULL,
+ created_at INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS anti_twin_global_identifier_blacklist (
+ identifier_hash TEXT PRIMARY KEY, identifier_type TEXT NOT NULL, reason TEXT NOT NULL,
+ created_by INTEGER NOT NULL, created_at INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_global_blacklist_active ON anti_twin_global_blacklist(active,user_id);
 CREATE TABLE IF NOT EXISTS giveaway_uploads (
  id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL,
  image_data BLOB NOT NULL, filename TEXT NOT NULL, mime_type TEXT NOT NULL,
