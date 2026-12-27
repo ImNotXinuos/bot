@@ -46,6 +46,7 @@ from aiogram.types import (
     Message,
     MenuButtonDefault,
     BotCommand,
+    ChatMemberUpdated,
 )
 try:
     from dotenv import load_dotenv
@@ -402,19 +403,25 @@ async def web_channel_blacklist(request):
     if request.method == "GET":
         raw_channel = request.query.get("channel_id", "").strip()
         if not raw_channel:
-            candidates = db.execute(
+            saved = db.execute(
+                "SELECT channel_id FROM user_saved_channels WHERE user_id=? ORDER BY title COLLATE NOCASE", (uid,)
+            ).fetchall()
+            legacy = db.execute(
                 "SELECT DISTINCT channel_id FROM giveaways WHERE created_by=? ORDER BY channel_id", (uid,)
             ).fetchall()
+            candidates = list(dict.fromkeys([str(x["channel_id"]) for x in saved + legacy]))
             channels = []
-            for item in candidates:
+            for raw_channel in candidates:
                 try:
-                    key, title = await verify_channel_block_admin(request, item["channel_id"])
+                    key, title = await verify_channel_block_admin(request, raw_channel)
+                    save_user_channel(uid, await bot.get_chat(key))
                     if not any(x["channel_id"] == key for x in channels):
                         channels.append({"channel_id": key, "title": title})
                 except web.HTTPException:
                     continue
             return web.json_response({"ok": True, "channels": channels})
         channel_key, title = await verify_channel_block_admin(request, raw_channel)
+        save_user_channel(uid, await bot.get_chat(channel_key))
         users = db.execute("SELECT user_id,reason,created_at,active FROM anti_twin_channel_user_blacklist WHERE channel_id=? ORDER BY created_at DESC LIMIT 500",(channel_key,)).fetchall()
         usernames = db.execute("SELECT username,reason,created_at,active FROM anti_twin_channel_username_blacklist WHERE channel_id=? ORDER BY created_at DESC LIMIT 500",(channel_key,)).fetchall()
         identifiers = db.execute("SELECT identifier_hash,identifier_type,substr(identifier_hash,1,12) AS fingerprint,reason,created_at,active FROM anti_twin_channel_identifier_blacklist WHERE channel_id=? ORDER BY created_at DESC LIMIT 500",(channel_key,)).fetchall()
@@ -1097,6 +1104,56 @@ async def web_action(request):
         return web.json_response({"ok": True, "message": "Конкурс отменён"})
     raise web.HTTPNotFound(text="Неизвестное действие")
 
+def save_user_channel(user_id: int, chat):
+    channel_id = str(chat.id)
+    stamp = now_ts()
+    db.execute(
+        """INSERT INTO user_saved_channels(user_id,channel_id,title,username,added_at,last_verified)
+           VALUES(?,?,?,?,?,?)
+           ON CONFLICT(user_id,channel_id) DO UPDATE SET
+             title=excluded.title,username=excluded.username,last_verified=excluded.last_verified""",
+        (int(user_id), channel_id, str(getattr(chat, "title", None) or channel_id),
+         getattr(chat, "username", None), stamp, stamp)
+    )
+    db.commit()
+
+
+async def web_user_channels(request):
+    uid = int(request["tg_user"]["id"])
+    bot = request.app["bot"]
+    saved = db.execute(
+        "SELECT channel_id FROM user_saved_channels WHERE user_id=? ORDER BY title COLLATE NOCASE",
+        (uid,)
+    ).fetchall()
+    legacy = db.execute(
+        "SELECT DISTINCT channel_id FROM giveaways WHERE created_by=? ORDER BY channel_id",
+        (uid,)
+    ).fetchall()
+    candidates = list(dict.fromkeys([str(x["channel_id"]) for x in saved + legacy]))
+    channels = []
+    me = await bot.get_me()
+    for raw in candidates:
+        try:
+            chat = await bot.get_chat(raw)
+            bot_member = await bot.get_chat_member(chat.id, me.id)
+            user_member = await bot.get_chat_member(chat.id, uid)
+            if bot_member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
+                continue
+            if user_member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
+                continue
+            if not any(x["channel_id"] == str(chat.id) for x in channels):
+                save_user_channel(uid, chat)
+                channels.append({
+                    "channel_id": str(chat.id),
+                    "title": chat.title or chat.username or str(chat.id),
+                    "username": chat.username or ""
+                })
+        except Exception as exc:
+            log.info("Saved channel %s unavailable for user %s: %s", raw, uid, type(exc).__name__)
+    channels.sort(key=lambda x: str(x["title"]).casefold())
+    return web.json_response({"ok": True, "channels": channels})
+
+
 async def web_check_channel(request):
     uid = int(request["tg_user"]["id"])
     data = await request.json()
@@ -1114,7 +1171,8 @@ async def web_check_channel(request):
         if not getattr(bot_member, "can_post_messages", False):
             raise web.HTTPBadRequest(text="У бота нет права публиковать сообщения")
         chat = await bot.get_chat(channel)
-        return web.json_response({"ok": True, "message": "Права проверены: бот и вы можете работать с каналом", "channel": chat.title or channel})
+        save_user_channel(uid, chat)
+        return web.json_response({"ok": True, "message": "Права проверены, канал сохранён в вашем списке", "channel": chat.title or channel})
     except web.HTTPException:
         raise
     except Exception as exc:
@@ -1310,6 +1368,7 @@ async def start_webapp(bot):
     app.router.add_get("/health", web_health)
     app.router.add_get("/favicon.ico", web_favicon)
     app.router.add_get("/api/me", web_me)
+    app.router.add_get("/api/channels", web_user_channels)
     app.router.add_get("/api/security/status", web_security_status)
     app.router.add_post("/api/security/passkey/register/options", web_passkey_register_options)
     app.router.add_post("/api/security/passkey/register/verify", web_passkey_register_verify)
@@ -1571,6 +1630,16 @@ CREATE TABLE IF NOT EXISTS anti_twin_channel_identifier_blacklist (
 CREATE TABLE IF NOT EXISTS anti_twin_channel_aliases (
  channel_id TEXT NOT NULL,channel_alias TEXT NOT NULL,PRIMARY KEY(channel_id,channel_alias)
 );
+CREATE TABLE IF NOT EXISTS user_saved_channels (
+ user_id INTEGER NOT NULL,
+ channel_id TEXT NOT NULL,
+ title TEXT NOT NULL,
+ username TEXT,
+ added_at INTEGER NOT NULL,
+ last_verified INTEGER NOT NULL,
+ PRIMARY KEY(user_id,channel_id)
+);
+CREATE INDEX IF NOT EXISTS idx_user_saved_channels_user ON user_saved_channels(user_id,last_verified DESC);
 CREATE INDEX IF NOT EXISTS idx_channel_user_blacklist ON anti_twin_channel_user_blacklist(channel_id,active);
 CREATE INDEX IF NOT EXISTS idx_channel_username_blacklist ON anti_twin_channel_username_blacklist(channel_id,active);
 CREATE INDEX IF NOT EXISTS idx_channel_identifier_blacklist ON anti_twin_channel_identifier_blacklist(channel_id,active);
@@ -3238,6 +3307,27 @@ async def cancel_cmd(m: Message, bot: Bot, state: FSMContext):
         except Exception:
             pass
     await m.answer(f"Розыгрыш #{gid} отменён.")
+
+
+@router.my_chat_member()
+async def remember_channel_bot_membership(event: ChatMemberUpdated, bot: Bot):
+    chat = event.chat
+    if getattr(chat, "type", None) != "channel":
+        return
+    old_status = getattr(event.old_chat_member, "status", "")
+    new_status = getattr(event.new_chat_member, "status", "")
+    if new_status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
+        return
+    actor = getattr(event, "from_user", None)
+    if not actor:
+        return
+    try:
+        bot_member = await bot.get_chat_member(chat.id, (await bot.get_me()).id)
+        if bot_member.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
+            save_user_channel(actor.id, chat)
+            log.info("Saved channel from my_chat_member update: user=%s channel=%s old=%s", actor.id, chat.id, old_status)
+    except Exception as exc:
+        log.warning("Could not save channel membership update: %s", type(exc).__name__)
 
 
 @router.message(New.channel, F.forward_from_chat)
