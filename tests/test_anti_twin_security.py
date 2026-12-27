@@ -32,6 +32,48 @@ class FakeRequest:
         return self.payload
 
 
+class FakeJoinRequest:
+    def __init__(self, user_id, payload):
+        self.user = {"id": user_id, "first_name": "Test"}
+        self.payload = payload
+        self.headers = {"X-Real-IP": "198.51.100.40"}
+        self.remote = "198.51.100.40"
+        self.app = {"bot": object()}
+
+    def __getitem__(self, key):
+        if key == "tg_user":
+            return self.user
+        raise KeyError(key)
+
+    async def json(self):
+        return self.payload
+
+
+def make_installation_proof(gid, uid, device_id, installation_id):
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+
+    private = ec.generate_private_key(ec.SECP256R1())
+    numbers = private.public_key().public_numbers()
+    jwk = {
+        "kty": "EC", "crv": "P-256",
+        "x": b64u(numbers.x.to_bytes(32, "big")),
+        "y": b64u(numbers.y.to_bytes(32, "big")),
+    }
+    signed_at, nonce = bot.now_ts(), secrets.token_hex(24)
+    message = "|".join([str(gid), str(uid), device_id, installation_id,
+                        str(signed_at), nonce]).encode()
+    der = private.sign(message, ec.ECDSA(hashes.SHA256()))
+    r, sig_s = decode_dss_signature(der)
+    return {
+        "public_key": jwk,
+        "signature": b64u(r.to_bytes(32, "big") + sig_s.to_bytes(32, "big")),
+        "signed_at": signed_at,
+        "nonce": nonce,
+    }
+
+
 class AntiTwinSecurityTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         bot.db.execute("DELETE FROM installation_key_nonces")
@@ -129,6 +171,88 @@ class AntiTwinSecurityTests(unittest.IsolatedAsyncioTestCase):
         # Наличие клиентского ID означает, что IP не используется как общий лимитер.
         self.assertTrue(bot.allow_registration_attempt(gid, "device-a", None, "203.0.113.10", limit=1))
         self.assertTrue(bot.allow_registration_attempt(gid, "device-b", None, "203.0.113.10", limit=1))
+
+    async def _create_active_giveaway(self, gid):
+        bot.db.execute(
+            "INSERT INTO giveaways(id,channel_id,kind,text,button,winners_cnt,status,created_by,end_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            (gid, "@test_channel", "normal", "Test giveaway", "Join", 1, "active", 123, bot.now_ts()+3600),
+        )
+        bot.db.commit()
+
+    async def _web_join(self, gid, uid, device_id, installation_id, step_up_token=None):
+        payload = {
+            "giveaway_id": gid,
+            "device_id": device_id,
+            "installation_id": installation_id,
+            "installation_proof": make_installation_proof(gid, uid, device_id, installation_id),
+        }
+        if step_up_token:
+            payload["step_up_token"] = step_up_token
+        return await bot.web_join(FakeJoinRequest(uid, payload))
+
+    async def test_web_join_records_participant_and_blocks_second_account_on_same_device(self):
+        gid = 876541
+        device_id = "11111111-1111-4111-8111-111111111111"
+        installation_id = "22222222-2222-4222-8222-222222222222"
+        await self._create_active_giveaway(gid)
+
+        with patch.object(bot, "CHECK_SUBSCRIPTION", False), \\
+             patch.object(bot, "log_giveaway_event"):
+            first = await self._web_join(gid, 700001, device_id, installation_id)
+            self.assertEqual(first.status, 200)
+            self.assertEqual(bot.db.execute(
+                "SELECT COUNT(*) AS n FROM participants WHERE giveaway_id=?", (gid,)
+            ).fetchone()["n"], 1)
+
+            second = await self._web_join(gid, 700002, device_id, installation_id)
+            self.assertEqual(second.status, 200)
+            rows = bot.db.execute(
+                "SELECT user_id FROM participants WHERE giveaway_id=?", (gid,)
+            ).fetchall()
+            self.assertEqual([int(row["user_id"]) for row in rows], [700001])
+            self.assertGreaterEqual(bot.db.execute(
+                "SELECT COUNT(*) AS n FROM anti_twin_account_links WHERE giveaway_id=?", (gid,)
+            ).fetchone()["n"], 2)
+
+    async def test_stepup_retry_requires_fresh_installation_proof_nonce(self):
+        gid = 876542
+        uid = 700003
+        device_id = "33333333-3333-4333-8333-333333333333"
+        installation_id = "44444444-4444-4444-8444-444444444444"
+        await self._create_active_giveaway(gid)
+        bot.db.execute(
+            "INSERT INTO anti_twin_passkeys(credential_id,user_id,public_key,sign_count,transports_json,created_at,last_used) "
+            "VALUES(?,?,?,?,?,?,NULL)",
+            ("eligible-test-passkey", uid, b64u(b"public"), 0, "[]", bot.now_ts()-90000),
+        )
+        bot.db.commit()
+
+        with patch.object(bot, "CHECK_SUBSCRIPTION", False), \\
+             patch.object(bot, "anti_twin_risk_for_join", return_value={"score": 90, "linked_accounts": [700001]}), \\
+             patch.object(bot, "_stepup_consume", side_effect=[False, True]), \\
+             patch.object(bot, "log_giveaway_event"):
+            first_payload = {
+                "giveaway_id": gid, "device_id": device_id, "installation_id": installation_id,
+                "installation_proof": make_installation_proof(gid, uid, device_id, installation_id),
+            }
+            first = await bot.web_join(FakeJoinRequest(uid, first_payload))
+            self.assertEqual(first.status, 428)
+            first_body = json.loads(first.text)
+            self.assertTrue(first_body["verification_required"])
+
+            # The browser must sign again after Passkey: the first nonce was consumed
+            # while the server evaluated risk and returned HTTP 428.
+            retry_payload = {
+                **first_payload,
+                "installation_proof": make_installation_proof(gid, uid, device_id, installation_id),
+                "step_up_token": "one-time-step-up-token",
+            }
+            retry = await bot.web_join(FakeJoinRequest(uid, retry_payload))
+            self.assertEqual(retry.status, 200)
+            self.assertEqual(bot.db.execute(
+                "SELECT COUNT(*) AS n FROM participants WHERE giveaway_id=? AND user_id=?", (gid, uid)
+            ).fetchone()["n"], 1)
 
     async def test_passkey_auth_challenge_cannot_be_replayed(self):
         uid = 777
