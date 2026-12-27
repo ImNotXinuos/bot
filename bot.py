@@ -113,7 +113,7 @@ def validate_telegram_init_data(init_data: str):
 
 @web.middleware
 async def miniapp_auth(request, handler):
-    if request.path == "/" or request.path.startswith("/assets/") or request.path == "/health":
+    if request.path in ("/", "/favicon.ico") or request.path.startswith("/assets/") or request.path == "/health":
         return await handler(request)
     raw = request.headers.get("Authorization", "")
     init_data = raw.removeprefix("tma ").strip()
@@ -1104,13 +1104,25 @@ async def web_events(request):
     return web.json_response({"ok": True, "items": rows})
 
 async def web_dashboard(request):
-    return web.FileResponse(Path(__file__).parent / "web" / "index.html")
+    # The dashboard HTML contains asset version URLs; never let a proxy/WebView keep an old shell.
+    return web.FileResponse(
+        Path(__file__).parent / "web" / "index.html",
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+            "Expires": "0",
+        },
+    )
+
+async def web_favicon(request):
+    return web.Response(status=204)
 
 async def start_webapp(bot):
     app = web.Application(client_max_size=9 * 1024 * 1024, middlewares=[miniapp_auth])
     app['bot'] = bot
     app.router.add_get("/", web_dashboard)
     app.router.add_get("/health", web_health)
+    app.router.add_get("/favicon.ico", web_favicon)
     app.router.add_get("/api/me", web_me)
     app.router.add_get("/api/security/status", web_security_status)
     app.router.add_post("/api/security/passkey/register/options", web_passkey_register_options)
