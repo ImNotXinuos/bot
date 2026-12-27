@@ -172,6 +172,10 @@ async def web_join(request):
     async def capture_reply(message, keyboard=None, extra_data=None):
         captured["message"] = str(message)
 
+    if not allow_registration_attempt(gid, device_id, installation_id, ip_address):
+        log_giveaway_event(gid, "anti_twin_rate_limited", json.dumps({"user_id": user.id}, ensure_ascii=False))
+        raise web.HTTPTooManyRequests(text="Слишком много попыток регистрации. Подождите 10 минут и попробуйте снова.")
+
     bot = request.app["bot"]
     await process_join_user(
         bot, gid, user, capture_reply, ip_address=ip_address,
@@ -938,6 +942,14 @@ CREATE TABLE IF NOT EXISTS device_identifier_accounts (
 );
 CREATE INDEX IF NOT EXISTS idx_device_identifier_accounts_user
  ON device_identifier_accounts(user_id);
+CREATE TABLE IF NOT EXISTS anti_twin_rate_limits (
+ giveaway_id INTEGER NOT NULL,
+ identifier_hash TEXT NOT NULL,
+ window_start INTEGER NOT NULL,
+ attempts INTEGER NOT NULL DEFAULT 0,
+ last_attempt INTEGER NOT NULL,
+ PRIMARY KEY(giveaway_id, identifier_hash)
+);
 CREATE TABLE IF NOT EXISTS giveaway_uploads (
  id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL,
  image_data BLOB NOT NULL, filename TEXT NOT NULL, mime_type TEXT NOT NULL,
@@ -963,6 +975,51 @@ def fmt_ts(ts: int) -> str:
 def _anti_twin_identifier_hash(value: str) -> str:
     """HMAC-хеш идентификатора: исходные UUID не хранятся в глобальном реестре."""
     return hmac.new(ANTI_TWIN_SECRET.encode("utf-8"), value.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def allow_registration_attempt(gid: int, device_id: str | None,
+                               installation_id: str | None, ip_address: str | None,
+                               limit: int = 8, window_seconds: int = 600) -> bool:
+    """Ограничивает частые попытки; IP применяется только как rate-limit fallback."""
+    identifiers = []
+    if device_id:
+        identifiers.append(_anti_twin_identifier_hash("uuid:" + device_id))
+    if installation_id:
+        identifiers.append(_anti_twin_identifier_hash("installation:" + installation_id))
+    if not identifiers and ip_address:
+        identifiers.append(_anti_twin_identifier_hash("ip:" + ip_address))
+    if not identifiers:
+        return True
+
+    stamp = now_ts()
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        for digest in identifiers:
+            row = db.execute(
+                "SELECT window_start,attempts FROM anti_twin_rate_limits WHERE giveaway_id=? AND identifier_hash=?",
+                (gid, digest)
+            ).fetchone()
+            if row and int(row["window_start"]) > stamp - window_seconds and int(row["attempts"]) >= limit:
+                db.rollback()
+                return False
+            if row and int(row["window_start"]) > stamp - window_seconds:
+                db.execute(
+                    "UPDATE anti_twin_rate_limits SET attempts=attempts+1,last_attempt=? WHERE giveaway_id=? AND identifier_hash=?",
+                    (stamp, gid, digest)
+                )
+            else:
+                db.execute(
+                    """INSERT INTO anti_twin_rate_limits(giveaway_id,identifier_hash,window_start,attempts,last_attempt)
+                       VALUES(?,?,?,1,?)
+                       ON CONFLICT(giveaway_id,identifier_hash) DO UPDATE SET
+                         window_start=excluded.window_start,attempts=1,last_attempt=excluded.last_attempt""",
+                    (gid, digest, stamp, stamp)
+                )
+        db.commit()
+        return True
+    except Exception:
+        db.rollback()
+        raise
 
 
 def claim_device_for_join(gid: int, user_id: int, device_id: str | None,
