@@ -124,6 +124,10 @@ def validate_telegram_init_data(init_data: str):
 
 @web.middleware
 async def miniapp_auth(request, handler):
+    # Браузерный CORS preflight не содержит Authorization. Он не является
+    # API-вызовом и не должен проходить Telegram initData-аутентификацию.
+    if request.method == "OPTIONS":
+        return await handler(request)
     if request.path in ("/", "/favicon.ico") or request.path.startswith("/assets/") or request.path.startswith("/media/giveaway/") or request.path == "/health":
         return await handler(request)
     raw = request.headers.get("Authorization", "")
@@ -133,8 +137,8 @@ async def miniapp_auth(request, handler):
         user, reason = validate_telegram_init_data(raw[4:].strip())
     if not user:
         # Не записываем initData, Telegram ID, подпись или токен в логи.
-        log.warning("Mini App auth rejected: reason=%s path=%s origin=%s",
-                    reason, request.path, request.headers.get("Origin", "")[:160])
+        log.warning("Mini App auth rejected: method=%s reason=%s path=%s origin=%s",
+                    request.method, reason, request.path, request.headers.get("Origin", "")[:160])
         return web.json_response({
             "ok": False,
             "error": "Telegram authorization required",
