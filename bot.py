@@ -366,7 +366,7 @@ async def web_global_blacklist(request):
         raise web.HTTPForbidden(text="Доступ только владельцу бота")
     if request.method == "GET":
         users = db.execute("SELECT user_id,reason,created_by,created_at,active FROM anti_twin_global_blacklist ORDER BY created_at DESC LIMIT 500").fetchall()
-        identifiers = db.execute("SELECT identifier_type,substr(identifier_hash,1,12) AS fingerprint,reason,created_by,created_at,active FROM anti_twin_global_identifier_blacklist ORDER BY created_at DESC LIMIT 500").fetchall()
+        identifiers = db.execute("SELECT identifier_hash,identifier_type,substr(identifier_hash,1,12) AS fingerprint,reason,created_by,created_at,active FROM anti_twin_global_identifier_blacklist ORDER BY created_at DESC LIMIT 500").fetchall()
         known_identifiers = db.execute("""
             SELECT r.identifier_hash,r.identifier_type,
                    substr(r.identifier_hash,1,12) AS fingerprint,
