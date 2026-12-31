@@ -960,7 +960,10 @@ async def web_edit_giveaway(request):
         raise web.HTTPBadRequest(text="Для нового изображения загрузите файл через редактор")
     if ga["status"] == "active" and ga.get("photo") and not photo:
         raise web.HTTPBadRequest(text="У активного конкурса нельзя убрать изображение. Можно заменить его другим файлом.")
-    # Проверяем дополнительные каналы до изменения базы.
+    # Дополнительные каналы — каналы партнёров: их владельцу не нужно
+    # быть администратором основного канала, а боту не обязательно быть
+    # администратором партнёрского канала. Права на публикацию проверяем
+    # только для основного канала конкурса.
     new_channels = []
     for channel in re.split(r"[,\s]+", extra_channels):
         channel = channel.strip()
@@ -969,16 +972,13 @@ async def web_edit_giveaway(request):
     bot = request.app["bot"]
     for channel in new_channels:
         try:
-            owner_member = await bot.get_chat_member(channel, int(request["tg_user"]["id"]))
-            bot_member = await bot.get_chat_member(channel, (await bot.get_me()).id)
-            if owner_member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
-                raise web.HTTPForbidden(text=f"Вы не администратор канала {channel}")
-            if bot_member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR) or not getattr(bot_member, "can_post_messages", False):
-                raise web.HTTPBadRequest(text=f"У бота нет прав публикации в канале {channel}")
+            partner_chat = await bot.get_chat(channel)
+            if getattr(partner_chat.type, "value", partner_chat.type) != "channel":
+                raise web.HTTPBadRequest(text=f"{channel} не является Telegram-каналом")
         except web.HTTPException:
             raise
         except Exception:
-            raise web.HTTPBadRequest(text=f"Не удалось проверить канал {channel}. Проверьте username и права бота")
+            raise web.HTTPBadRequest(text=f"Не удалось найти канал-партнёр {channel}. Проверьте публичный username")
 
     targets = {}
     raw_targets = str(data.get("sub_targets") or "").strip()
@@ -1287,29 +1287,39 @@ async def web_create_giveaway(request):
     except (TypeError, ValueError):
         raise web.HTTPBadRequest(text="Проверьте количество победителей и лимит")
     bot = request.app["bot"]
-    # Проверяем основной и все дополнительные каналы до записи конкурса.
+    # Создатель и бот должны иметь права только в основном канале — туда
+    # публикуется исходный конкурс. Каналы партнёров доступны по username:
+    # не требуем, чтобы создатель или бот были их администраторами.
     extra_channels = []
     for item in re.split(r"[,\s]+", str(data.get("extra_channels") or "").strip()):
         item = item.strip()
         if item and item != channel and item not in extra_channels:
             extra_channels.append(item)
-    for target_channel in [channel] + extra_channels:
+    try:
+        channel_chat = await bot.get_chat(channel)
+        member = await bot.get_chat_member(channel_chat.id, uid)
+        if not is_telegram_channel_admin(member):
+            status = getattr(member.status, "value", member.status)
+            log.warning("Giveaway creation denied: user=%s channel=%s returned_status=%s",
+                        uid, channel_chat.id, status)
+            raise web.HTTPForbidden(text=f"Ваш аккаунт не администратор основного канала {channel_chat.title or channel} (статус Telegram: {status})")
+        bot_member = await bot.get_chat_member(channel_chat.id, (await bot.get_me()).id)
+        if not is_telegram_channel_admin(bot_member) or not getattr(bot_member, "can_post_messages", False):
+            raise web.HTTPBadRequest(text=f"Добавьте бота администратором основного канала {channel_chat.title or channel} с правом публикации")
+        save_user_channel(uid, channel_chat)
+    except web.HTTPException:
+        raise
+    except Exception:
+        raise web.HTTPBadRequest(text=f"Не удалось проверить основной канал {channel}. Проверьте username и права бота")
+    for partner_channel in extra_channels:
         try:
-            channel_chat = await bot.get_chat(target_channel)
-            member = await bot.get_chat_member(channel_chat.id, uid)
-            if not is_telegram_channel_admin(member):
-                status = getattr(member.status, "value", member.status)
-                log.warning("Giveaway creation denied: user=%s channel=%s returned_status=%s",
-                            uid, channel_chat.id, status)
-                raise web.HTTPForbidden(text=f"Ваш аккаунт не администратор канала {channel_chat.title or target_channel} (статус Telegram: {status})")
-            bot_member = await bot.get_chat_member(channel_chat.id, (await bot.get_me()).id)
-            if not is_telegram_channel_admin(bot_member) or not getattr(bot_member, "can_post_messages", False):
-                raise web.HTTPBadRequest(text=f"Добавьте бота администратором канала {channel_chat.title or target_channel} с правом публикации")
-            save_user_channel(uid, channel_chat)
+            partner_chat = await bot.get_chat(partner_channel)
+            if getattr(partner_chat.type, "value", partner_chat.type) != "channel":
+                raise web.HTTPBadRequest(text=f"{partner_channel} не является Telegram-каналом")
         except web.HTTPException:
             raise
         except Exception:
-            raise web.HTTPBadRequest(text=f"Не удалось проверить канал {target_channel}. Проверьте username и права бота")
+            raise web.HTTPBadRequest(text=f"Не удалось найти канал-партнёр {partner_channel}. Укажите публичный @username")
 
     end_at = None
     if kind == "normal":
@@ -2919,7 +2929,13 @@ async def is_subscribed(bot: Bot, channel_id: str, user_id: int) -> bool:
         m = await bot.get_chat_member(channel_id, user_id)
         return m.status in (ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR,
                             ChatMemberStatus.CREATOR, ChatMemberStatus.RESTRICTED)
-    except Exception:
+    except Exception as exc:
+        # Telegram гарантирует getChatMember для других пользователей,
+        # когда бот является администратором канала. Для партнёрских каналов
+        # без админки проверка может быть недоступна: не блокируем участника
+        # ошибкой API, но пишем предупреждение организатору в логи.
+        log.warning("Не удалось достоверно проверить подписку: channel=%s user=%s error=%s",
+                    channel_id, user_id, exc)
         return True
 
 
@@ -3464,14 +3480,9 @@ async def extra_channels_input(m: Message, state: FSMContext, bot: Bot):
             
         try:
             chat_obj = await bot.get_chat(ch)
-            bot_member = await bot.get_chat_member(chat_obj.id, (await bot.get_me()).id)
-            if bot_member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
-                return await m.answer(
-                    f"❌ В канале партнёра <b>{html.escape(chat_obj.title or ch)}</b> бот не является администратором!\n\n"
-                    f"Попросите владельца канала добавить @{BOT_USERNAME} в администраторы (для проверки подписок), "
-                    f"после чего отправьте @username снова или нажмите «Пропустить».",
-                    reply_markup=kb([("➡️ Пропустить (без этого канала)", "extra:none")])
-                )
+            if getattr(chat_obj.type, "value", chat_obj.type) != "channel":
+                return await m.answer(f"❌ <b>{html.escape(chat_obj.title or ch)}</b> не является Telegram-каналом.")
+            # Для канала-партнёра не требуем админку у бота или у создателя.
             valid_channels.append(ch)
             extra_channel_labels[ch] = (
                 f"@{chat_obj.username}" if chat_obj.username
