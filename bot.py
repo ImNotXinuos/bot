@@ -3690,16 +3690,36 @@ async def set_max_participants(m: Message, state: FSMContext):
 
 
 async def ask_end_at(m: Message, state: FSMContext):
+    data = await state.get_data()
+    limit = data.get("max_participants")
+    if limit:
+        prompt = (
+            f"⏰ Можно указать максимальный срок конкурса или завершать его только по количеству участников.\\n\\n"
+            f"Сейчас установлен порог: <b>{int(limit)}</b> участников.\\n"
+            "• Отправьте дату и время, чтобы добавить запасной срок.\\n"
+            "• Напишите <code>без срока</code>, если конкурс должен завершиться только при наборе указанного количества участников."
+        )
+    else:
+        prompt = (
+            "⏰ До какого времени идёт розыгрыш?\\n"
+            "Укажите дату и время в формате <code>25.12.2026 18:00</code>."
+        )
     await state.set_state(New.end_at)
-    await m.answer("⏰ До какого времени идёт розыгрыш (максимальный срок)?\n"
-                   "Если участников наберётся раньше — бот завершит его сразу.\n"
-                   "Формат: <code>25.12.2026 18:00</code>")
+    await m.answer(prompt)
 
 
 async def set_end(m: Message, state: FSMContext):
+    raw = (m.text or "").strip().lower()
+    if raw in ("без срока", "без времени", "только по участникам", "0"):
+        data = await state.get_data()
+        if not data.get("max_participants"):
+            return await m.answer("Без срока можно оставить только конкурс с установленным лимитом участников. Сначала укажите количество участников.")
+        await state.update_data(end_at=None)
+        return await ask_post_at(m, state)
+
     ts = parse_dt(m.text)
     if ts is None:
-        return await m.answer("Не понял дату. Пример: <code>25.12.2026 18:00</code> или <code>21:00</code>")
+        return await m.answer("Не понял дату. Пример: <code>25.12.2026 18:00</code>. Если установлен лимит участников, можно написать <code>без срока</code>.")
     if ts <= now_ts():
         curr_str = datetime.now(TZ).strftime("%d.%m.%Y %H:%M")
         return await m.answer(
