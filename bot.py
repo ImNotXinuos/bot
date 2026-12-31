@@ -3491,7 +3491,7 @@ async def extra_channels_input(m: Message, state: FSMContext, bot: Bot):
         except Exception as e:
             return await m.answer(
                 f"❌ Не удалось получить доступ к каналу <code>{html.escape(ch)}</code>: {html.escape(str(e))}\n\n"
-                f"Убедитесь, что имя указано верно и бот добавлен в канал.",
+                f"Убедитесь, что канал публичный и username указан правильно. Админка у бота для добавления канала не требуется.",
                 reply_markup=kb([("➡️ Пропустить (без партнёров)", "extra:none")])
             )
             
