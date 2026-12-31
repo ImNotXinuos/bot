@@ -634,10 +634,12 @@ async def web_join(request):
         log_giveaway_event(gid,"anti_twin_proof_missing",json.dumps({"user_id":user.id},ensure_ascii=False))
     # На BotHost приложение может находиться за reverse proxy; X-Real-IP задаётся прокси.
     ip_address = (request.headers.get("X-Real-IP") or request.remote or "").strip() or None
-    captured = {"message": "Не удалось зарегистрировать участие"}
+    captured = {"message": "Не удалось зарегистрировать участие", "unsubscribed": []}
 
     async def capture_reply(message, keyboard=None, extra_data=None):
         captured["message"] = str(message)
+        if isinstance(extra_data, dict):
+            captured["unsubscribed"] = extra_data.get("unsubscribed", []) or []
 
     if not allow_registration_attempt(gid, device_id, installation_id, ip_address):
         log_giveaway_event(gid, "anti_twin_rate_limited", json.dumps({"user_id": user.id}, ensure_ascii=False))
@@ -653,7 +655,11 @@ async def web_join(request):
         "device_id_present": bool(device_id),
         "ip_present": bool(ip_address)
     }, ensure_ascii=False))
-    return web.json_response({"ok": True, "message": captured["message"]})
+    return web.json_response({
+        "ok": True,
+        "message": captured["message"],
+        "unsubscribed": captured.get("unsubscribed", [])
+    })
 
 
 async def web_me(request):
