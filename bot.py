@@ -3179,18 +3179,18 @@ async def on_leave(cb: CallbackQuery, bot: Bot):
     try:
         gid = int(cb.data.split(":", 1)[1])
     except (ValueError, IndexError):
-        return await cb.answer("Некорректный конкурс.", show_alert=True)
+        return await cb.message.answer("Некорректный конкурс.")
     ga = get_ga(gid)
     if not ga or ga.get("status") != "active":
-        return await cb.answer("Отменить участие уже нельзя: конкурс завершён или закрыт.", show_alert=True)
+        return await cb.message.answer("Отменить участие уже нельзя: конкурс завершён или закрыт.")
     row = db.execute(
         "SELECT device_id,ip_address,is_winner FROM participants WHERE giveaway_id=? AND user_id=?",
         (gid, cb.from_user.id)
     ).fetchone()
     if not row:
-        return await cb.answer("Вы уже не участвуете в этом конкурсе.", show_alert=True)
+        return await cb.message.answer("Вы уже не участвуете в этом конкурсе.")
     if row.get("is_winner"):
-        return await cb.answer("Победитель не может отменить участие после выбора.", show_alert=True)
+        return await cb.message.answer("Победитель не может отменить участие после выбора.")
     db.execute(
         "INSERT OR REPLACE INTO participant_withdrawals(giveaway_id,user_id,device_id,ip_address,withdrawn_at) VALUES(?,?,?,?,?)",
         (gid, cb.from_user.id, row.get("device_id") or "", row.get("ip_address") or "", now_ts())
@@ -3198,7 +3198,7 @@ async def on_leave(cb: CallbackQuery, bot: Bot):
     db.execute("DELETE FROM participants WHERE giveaway_id=? AND user_id=?", (gid, cb.from_user.id))
     db.commit()
     log_giveaway_event(gid, "participant_withdrew", "user_id=" + str(cb.from_user.id))
-    await cb.answer("Вы вышли из конкурса. Повторно вступить можно, пока он открыт.", show_alert=True)
+    await cb.message.answer("Вы вышли из конкурса. Повторно вступить можно, пока он открыт.")
 
 
 @router.callback_query(F.data.startswith("join:"))
@@ -3215,7 +3215,7 @@ async def on_join(cb: CallbackQuery, bot: Bot):
         await cb.message.answer("Для регистрации откройте защищённую форму участия:", reply_markup=markup)
         return
     async def reply(msg: str, kb_markup):
-        await cb.answer(msg.replace("<b>", "").replace("</b>", "")[:200], show_alert=True)
+        await cb.message.answer(msg, reply_markup=kb_markup)
     await process_join_user(bot, gid, cb.from_user, reply)
 
 
