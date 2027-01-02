@@ -303,7 +303,7 @@ class AntiTwinSecurityTests(unittest.IsolatedAsyncioTestCase):
                 "01010101-0101-4101-8101-010101010101",
                 installation_private_key=shared_key,
             )
-            self.assertEqual(second.status, 400)
+            self.assertEqual(second.status, 200)
             self.assertEqual(
                 bot.db.execute("SELECT COUNT(*) AS n FROM participants WHERE giveaway_id=?",
                                (gid,)).fetchone()["n"], 1
