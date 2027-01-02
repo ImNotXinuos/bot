@@ -648,7 +648,7 @@ async def web_join(request):
     await process_join_user(
         bot, gid, user, capture_reply, ip_address=ip_address,
         device_id=device_id, installation_id=installation_id,
-        device_metadata=device_metadata
+        device_metadata=device_metadata, key_fingerprint=proof_status
     )
     log_giveaway_event(gid, "web_join_attempt", json.dumps({
         "user_id": user.id,
@@ -1659,6 +1659,15 @@ CREATE TABLE IF NOT EXISTS installation_key_registry (
  PRIMARY KEY(installation_hash,key_fingerprint)
 );
 CREATE TABLE IF NOT EXISTS installation_key_nonces (nonce_hash TEXT PRIMARY KEY,expires_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS channel_installation_key_accounts (
+ channel_id TEXT NOT NULL,key_fingerprint TEXT NOT NULL,user_id INTEGER NOT NULL,
+ first_seen INTEGER NOT NULL,last_seen INTEGER NOT NULL,
+ PRIMARY KEY(channel_id,key_fingerprint,user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_channel_installation_key_accounts_user
+ ON channel_installation_key_accounts(channel_id,user_id);
+CREATE INDEX IF NOT EXISTS idx_channel_installation_key_accounts_fingerprint
+ ON channel_installation_key_accounts(channel_id,key_fingerprint);
 
 CREATE INDEX IF NOT EXISTS idx_device_identifier_accounts_user
  ON device_identifier_accounts(user_id);
@@ -1782,6 +1791,27 @@ def verify_installation_proof(gid: int, user_id: int, device_id: str | None,
         try:
             db.execute("DELETE FROM installation_key_nonces WHERE expires_at<?",(now_ts(),))
             db.execute("INSERT INTO installation_key_nonces(nonce_hash,expires_at) VALUES(?,?)",(nh,now_ts()+600))
+            ga = get_ga(gid)
+            channel_id = str(ga.get("channel_id") or "") if ga else ""
+            if channel_id:
+                reused = db.execute(
+                    """SELECT user_id FROM channel_installation_key_accounts
+                       WHERE channel_id=? AND key_fingerprint=? AND user_id<>?
+                       ORDER BY first_seen ASC LIMIT 1""",
+                    (channel_id, fp, user_id)
+                ).fetchone()
+                if reused:
+                    db.commit()
+                    return False, "installation_key_reused"
+                stamp = now_ts()
+                db.execute(
+                    """INSERT INTO channel_installation_key_accounts
+                       (channel_id,key_fingerprint,user_id,first_seen,last_seen)
+                       VALUES(?,?,?,?,?)
+                       ON CONFLICT(channel_id,key_fingerprint,user_id)
+                       DO UPDATE SET last_seen=excluded.last_seen""",
+                    (channel_id, fp, user_id, stamp, stamp)
+                )
             if installation_id:
                 ih=_anti_twin_identifier_hash(installation_id); stamp=now_ts()
                 db.execute("INSERT OR IGNORE INTO installation_key_registry(installation_hash,key_fingerprint,first_seen,last_seen,last_user_id) VALUES(?,?,?,?,?)",(ih,fp,stamp,stamp,user_id))
@@ -1791,7 +1821,7 @@ def verify_installation_proof(gid: int, user_id: int, device_id: str | None,
             db.rollback(); return False,"replayed_nonce"
         except Exception:
             db.rollback(); raise
-        return True,fp[:12]
+        return True,fp
     except ImportError:
         log.exception("cryptography dependency unavailable"); return False,"verifier_unavailable"
     except Exception:
@@ -1856,16 +1886,48 @@ def record_anti_twin_link(source_user_id: int,target_user_id: int,gid: int,ident
 
 def claim_device_for_join(gid: int, user_id: int, device_id: str | None,
                           installation_id: str | None, ip_address: str | None,
-                          metadata: dict | None = None):
-    """UUID — основной идентификатор; IP используется только если UUID недоступен."""
+                          metadata: dict | None = None, channel_id: str | None = None,
+                          key_fingerprint: str | None = None):
+    """Постоянная привязка устройства и ключа к одному аккаунту в пределах канала."""
     identifiers = []
     if device_id:
         identifiers.append(("device_uuid", device_id))
     if installation_id:
         identifiers.append(("installation_id", installation_id))
 
-    # Для жёсткой блокировки учитываем только UUID устройства.
-    # Installation ID остаётся в истории и аналитике, но сам по себе не блокирует вход.
+    # Проверяем всю историю канала, а не только текущий конкурс.
+    # Отмена участия и новая регистрация в следующем конкурсе не освобождают устройство.
+    scope = str(channel_id or (get_ga(gid) or {}).get("channel_id") or "")
+    if scope:
+        for kind, value in identifiers:
+            digest = _anti_twin_identifier_hash(value)
+            previous = db.execute(
+                """SELECT c.user_id FROM giveaway_device_claims c
+                   JOIN giveaways g ON g.id=c.giveaway_id
+                   WHERE g.channel_id=? AND c.identifier_hash=?
+                     AND c.identifier_type=? AND c.user_id<>?
+                   ORDER BY c.claimed_at ASC LIMIT 1""",
+                (scope, digest, kind, user_id)
+            ).fetchone()
+            if previous:
+                other_user = int(previous["user_id"])
+                record_anti_twin_link(user_id, other_user, gid, kind)
+                record_anti_twin_link(other_user, user_id, gid, kind)
+                return other_user
+
+        if key_fingerprint:
+            previous_key = db.execute(
+                """SELECT user_id FROM channel_installation_key_accounts
+                   WHERE channel_id=? AND key_fingerprint=? AND user_id<>?
+                   ORDER BY first_seen ASC LIMIT 1""",
+                (scope, key_fingerprint, user_id)
+            ).fetchone()
+            if previous_key:
+                other_user = int(previous_key["user_id"])
+                record_anti_twin_link(user_id, other_user, gid, "installation_key")
+                record_anti_twin_link(other_user, user_id, gid, "installation_key")
+                return other_user
+
     existing_user_hashes = {
         row["identifier_hash"] for row in db.execute(
             "SELECT identifier_hash FROM giveaway_device_claims "
@@ -2947,7 +3009,7 @@ async def is_subscribed(bot: Bot, channel_id: str, user_id: int) -> bool:
 
 async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address: str | None = None,
                             device_id: str | None = None, installation_id: str | None = None,
-                            device_metadata: dict | None = None):
+                            device_metadata: dict | None = None, key_fingerprint: str | None = None):
     """Регистрация участника: UUID устройства основной, IP только резервный сигнал при отсутствии UUID."""
     async def send_func(msg, kb=None, extra_data=None):
         import inspect
@@ -3045,7 +3107,8 @@ async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address:
                 if db.execute("SELECT 1 FROM participants WHERE giveaway_id=? AND user_id=?", (gid, user.id)).fetchone():
                     db.rollback()
                     return await send_func("✅ <b>Вы уже участвуете в этом розыгрыше!</b>", participant_keyboard(ga))
-                conflict_user = claim_device_for_join(gid, user.id, device_id, installation_id, ip_address, device_metadata)
+                conflict_user = claim_device_for_join(gid, user.id, device_id, installation_id, ip_address, device_metadata,
+                                                       channel_id=ga["channel_id"], key_fingerprint=key_fingerprint)
                 if conflict_user:
                     db.rollback()
                     for kind, value in (("device_uuid", device_id), ("installation_id", installation_id)):
@@ -3086,7 +3149,8 @@ async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address:
         if db.execute("SELECT 1 FROM participants WHERE giveaway_id=? AND user_id=?", (gid, user.id)).fetchone():
             db.rollback()
             return await send_func("✅ <b>Вы уже участвуете в этом розыгрыше!</b>\n\nЖелаем удачи!", back_kb)
-        conflict_user = claim_device_for_join(gid, user.id, device_id, installation_id, ip_address, device_metadata)
+        conflict_user = claim_device_for_join(gid, user.id, device_id, installation_id, ip_address, device_metadata,
+                                                       channel_id=ga["channel_id"], key_fingerprint=key_fingerprint)
         if conflict_user:
             db.rollback()
             for kind, value in (("device_uuid", device_id), ("installation_id", installation_id)):
