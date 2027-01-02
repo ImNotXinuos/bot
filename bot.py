@@ -3288,29 +3288,18 @@ async def cmd_custom_emoji_id(m: Message):
 
 @router.message(CommandStart())
 async def start(m: Message, state: FSMContext):
-    """Единственная команда личного чата: открыть Mini App."""
+    """Главное меню управления конкурсами в обычной личке."""
     await state.clear()
-    app_url = WEBAPP_URL
-    parts = (m.text or "").split(maxsplit=1)
-    if len(parts) > 1 and parts[1].startswith("join_"):
-        try:
-            gid = int(parts[1].split("_", 1)[1])
-            ga = get_ga(gid)
-            # Ссылки участия из постов конкурса должны по-прежнему открывать
-            # Mini App сразу на форме конкретного активного конкурса.
-            if ga and ga.get("status") == "active":
-                app_url += ("&" if "?" in app_url else "?") + f"join={gid}"
-        except (TypeError, ValueError, IndexError):
-            pass
-
-    if not app_url:
-        return await m.answer("Приложение временно недоступно. Попробуйте позже.")
-
-    from aiogram.types import WebAppInfo
-    app_kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="📱 Открыть приложение", web_app=WebAppInfo(url=app_url))
-    ]])
-    await m.answer("Нажмите кнопку, чтобы открыть приложение.", reply_markup=app_kb)
+    await m.answer(
+        "Привет! Я помогу создать и вести конкурсы в Telegram-каналах.\n\n"
+        "Основные команды:\n"
+        "/создать — создать конкурс пошагово\n"
+        "/список — активные и запланированные конкурсы\n"
+        "/итоги ID — завершить конкурс досрочно\n"
+        "/повтор ID — выбрать новых победителей\n"
+        "/отмена ID — отменить конкурс\n"
+        "/помощь — все команды и инструкция"
+    )
 
 
 async def cmd_myid(m: Message):
@@ -3905,6 +3894,41 @@ async def confirm_ok(cb: CallbackQuery, state: FSMContext, bot: Bot):
 
 
 
+# ───────────────────────── регистрация команд и FSM личного чата ─────────────────────────
+router.message.register(help_cmd, Command("помощь", "help"))
+router.message.register(new, Command("создать", "new"))
+router.message.register(list_ga, Command("список", "list"))
+router.message.register(finish_cmd, Command("итоги", "finish"))
+router.message.register(reroll_cmd, Command("повтор", "reroll"))
+router.message.register(cancel_cmd, Command("отмена", "cancel"))
+router.message.register(stop, Command("стоп", "stop"))
+router.message.register(cmd_custom_emoji_id, Command("emojiid"))
+router.message.register(cmd_myid, Command("myid"))
+
+router.message.register(set_channel_forward, New.channel, F.forward_from_chat)
+router.message.register(set_channel_text, New.channel, F.text)
+router.message.register(extra_channels_input, New.extra_channels, F.text)
+router.message.register(set_photo, New.photo, F.photo)
+router.message.register(set_text, New.text, F.text)
+router.message.register(set_button, New.button, F.text)
+router.message.register(set_winners, New.winners, F.text)
+router.message.register(sub_target_input, New.sub_targets, F.text)
+router.message.register(set_max_participants, New.max_participants, F.text)
+router.message.register(set_end, New.end_at, F.text)
+router.message.register(set_post_at, New.post_at, F.text)
+
+router.callback_query.register(extra_channels_skip, F.data == "extra:none")
+router.callback_query.register(set_kind, F.data.startswith("k:"))
+router.callback_query.register(no_photo, F.data == "nophoto")
+router.callback_query.register(btn_default, F.data == "btn:default")
+router.callback_query.register(sub_target_skip, F.data == "subtarget:skip")
+router.callback_query.register(sub_target_skip_all, F.data == "subtarget:skip_all")
+router.callback_query.register(no_limit, F.data == "limit:none")
+router.callback_query.register(post_now, F.data == "post:now")
+router.callback_query.register(confirm_ok, F.data == "ok")
+router.callback_query.register(confirm_no, F.data == "no")
+
+
 async def main():
     global BOT_USERNAME
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
@@ -3916,21 +3940,19 @@ async def main():
         # Сначала запускаем веб-сервер на основном порту BotHost,
         # затем регистрируем ссылку Mini App в Telegram.
         web_runner = await start_webapp(bot)
-        if WEBAPP_URL:
-            from aiogram.types import MenuButtonWebApp, WebAppInfo
-            await bot.set_chat_menu_button(
-                menu_button=MenuButtonWebApp(
-                    text="Кабинет",
-                    web_app=WebAppInfo(url=WEBAPP_URL)
-                )
-            )
-            log.info("Mini App URL установлен: %s", WEBAPP_URL)
-        else:
-            await bot.set_chat_menu_button(menu_button=MenuButtonDefault())
-            log.warning("WEBAPP_URL не задан — кнопка Mini App отключена.")
-
-        # В личном чате управление доступно только через Mini App.
-        await bot.delete_my_commands()
+        # Возвращаем обычное меню команд в личной переписке.
+        await bot.set_chat_menu_button(menu_button=MenuButtonDefault())
+        from aiogram.types import BotCommand
+        await bot.set_my_commands([
+            BotCommand(command="start", description="Главное меню"),
+            BotCommand(command="создать", description="Создать конкурс"),
+            BotCommand(command="список", description="Мои активные конкурсы"),
+            BotCommand(command="итоги", description="Завершить конкурс досрочно"),
+            BotCommand(command="повтор", description="Повторно выбрать победителей"),
+            BotCommand(command="отмена", description="Отменить конкурс"),
+            BotCommand(command="помощь", description="Инструкция и все команды"),
+            BotCommand(command="emojiid", description="Получить ID Premium Emoji"),
+        ])
         dp = Dispatcher()
         dp.include_router(router)
         scheduler_task = asyncio.create_task(scheduler(bot))
