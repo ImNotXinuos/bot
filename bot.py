@@ -1792,7 +1792,7 @@ def verify_installation_proof(gid: int, user_id: int, device_id: str | None,
             db.execute("DELETE FROM installation_key_nonces WHERE expires_at<?",(now_ts(),))
             db.execute("INSERT INTO installation_key_nonces(nonce_hash,expires_at) VALUES(?,?)",(nh,now_ts()+600))
             ga = get_ga(gid)
-            channel_id = str(ga.get("channel_id") or "") if ga else ""
+            channel_id = str(ga["channel_id"] or "") if ga else ""
             if channel_id:
                 reused = db.execute(
                     """SELECT user_id FROM channel_installation_key_accounts
@@ -1897,7 +1897,10 @@ def claim_device_for_join(gid: int, user_id: int, device_id: str | None,
 
     # Проверяем всю историю канала, а не только текущий конкурс.
     # Отмена участия и новая регистрация в следующем конкурсе не освобождают устройство.
-    scope = str(channel_id or (get_ga(gid) or {}).get("channel_id") or "")
+    scope = str(channel_id or "")
+    if not scope:
+        giveaway_row = get_ga(gid)
+        scope = str(giveaway_row["channel_id"] or "") if giveaway_row else ""
     if scope:
         for kind, value in identifiers:
             digest = _anti_twin_identifier_hash(value)
