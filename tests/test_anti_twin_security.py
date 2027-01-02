@@ -322,7 +322,11 @@ class AntiTwinSecurityTests(unittest.IsolatedAsyncioTestCase):
         )
         bot.db.commit()
 
-        with patch.object(bot, "CHECK_SUBSCRIPTION", False), patch.object(bot, "anti_twin_risk_for_join", return_value={"score": 90, "linked_accounts": [700001]}), patch.object(bot, "_stepup_consume", side_effect=[False, True]), patch.object(bot, "log_giveaway_event"):
+        with patch.object(bot, "CHECK_SUBSCRIPTION", False), \
+             patch.object(bot, "resolve_channel_scope", new=AsyncMock(return_value=("@test_channel", "Test channel"))), \
+             patch.object(bot, "anti_twin_risk_for_join", return_value={"score": 90, "linked_accounts": [700001]}), \
+             patch.object(bot, "_stepup_consume", side_effect=[False, True]), \
+             patch.object(bot, "log_giveaway_event"):
             first_payload = {
                 "giveaway_id": gid, "device_id": device_id, "installation_id": installation_id,
                 "installation_proof": make_installation_proof(gid, uid, device_id, installation_id),
