@@ -3945,12 +3945,12 @@ async def main():
         from aiogram.types import BotCommand
         await bot.set_my_commands([
             BotCommand(command="start", description="Главное меню"),
-            BotCommand(command="создать", description="Создать конкурс"),
-            BotCommand(command="список", description="Мои активные конкурсы"),
-            BotCommand(command="итоги", description="Завершить конкурс досрочно"),
-            BotCommand(command="повтор", description="Повторно выбрать победителей"),
-            BotCommand(command="отмена", description="Отменить конкурс"),
-            BotCommand(command="помощь", description="Инструкция и все команды"),
+            BotCommand(command="new", description="Создать конкурс"),
+            BotCommand(command="list", description="Мои активные конкурсы"),
+            BotCommand(command="finish", description="Завершить конкурс досрочно"),
+            BotCommand(command="reroll", description="Повторно выбрать победителей"),
+            BotCommand(command="cancel", description="Отменить конкурс"),
+            BotCommand(command="help", description="Инструкция и все команды"),
             BotCommand(command="emojiid", description="Получить ID Premium Emoji"),
         ])
         dp = Dispatcher()
