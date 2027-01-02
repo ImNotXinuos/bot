@@ -3175,6 +3175,7 @@ async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address:
 
 @router.callback_query(F.data.startswith("leave:"))
 async def on_leave(cb: CallbackQuery, bot: Bot):
+    await cb.answer()
     try:
         gid = int(cb.data.split(":", 1)[1])
     except (ValueError, IndexError):
@@ -3202,6 +3203,7 @@ async def on_leave(cb: CallbackQuery, bot: Bot):
 
 @router.callback_query(F.data.startswith("join:"))
 async def on_join(cb: CallbackQuery, bot: Bot):
+    await cb.answer()
     gid = int(cb.data.split(":")[1])
     ga = get_ga(gid)
     if WEBAPP_URL and ga and ga.get("status") == "active":
@@ -3210,7 +3212,6 @@ async def on_join(cb: CallbackQuery, bot: Bot):
         markup = InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text="📱 Открыть участие", web_app=WebAppInfo(url=join_url))
         ]])
-        await cb.answer()
         await cb.message.answer("Для регистрации откройте защищённую форму участия:", reply_markup=markup)
         return
     async def reply(msg: str, kb_markup):
@@ -3487,8 +3488,8 @@ async def check_and_save_channel(m: Message, state: FSMContext, bot: Bot, channe
 
 
 async def extra_channels_skip(cb: CallbackQuery, state: FSMContext):
-    await state.update_data(extra_channels="")
     await cb.answer("Без доп. каналов")
+    await state.update_data(extra_channels="")
     await state.set_state(New.kind)
     await cb.message.answer(
         "Какой розыгрыш создаём?",
@@ -3551,11 +3552,11 @@ async def extra_channels_input(m: Message, state: FSMContext, bot: Bot):
     )
 
 async def set_kind(cb: CallbackQuery, state: FSMContext):
+    await cb.answer()
     await state.update_data(kind=cb.data[2:])
     await state.set_state(New.photo)
     await cb.message.edit_text("🖼 Пришлите картинку для поста (как фото) или нажмите «Без картинки».",
                                reply_markup=kb([("Без картинки", "nophoto")]))
-    await cb.answer()
 
 
 async def set_photo(m: Message, state: FSMContext):
@@ -3564,8 +3565,8 @@ async def set_photo(m: Message, state: FSMContext):
 
 
 async def no_photo(cb: CallbackQuery, state: FSMContext):
-    await state.update_data(photo=None)
     await cb.answer()
+    await state.update_data(photo=None)
     await ask_text(cb.message, state)
 
 
@@ -3697,8 +3698,8 @@ async def ask_max_participants(m: Message, state: FSMContext):
 
 
 async def no_limit(cb: CallbackQuery, state: FSMContext):
-    await state.update_data(max_participants=None)
     await cb.answer()
+    await state.update_data(max_participants=None)
     await ask_end_at(cb.message, state)
 
 
@@ -3840,8 +3841,8 @@ async def show_preview(m: Message, state: FSMContext):
 
 
 async def confirm_no(cb: CallbackQuery, state: FSMContext):
-    await state.clear()
     await cb.answer("Отменено")
+    await state.clear()
     await cb.message.answer("Розыгрыш не создан.")
 
 
