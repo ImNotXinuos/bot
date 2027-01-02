@@ -4,7 +4,7 @@ import json
 import types
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import patch, AsyncMock
 import base64
 import hashlib
 import secrets
@@ -50,12 +50,12 @@ class FakeJoinRequest:
         return self.payload
 
 
-def make_installation_proof(gid, uid, device_id, installation_id):
+def make_installation_proof(gid, uid, device_id, installation_id, private_key=None):
     from cryptography.hazmat.primitives.asymmetric import ec
     from cryptography.hazmat.primitives import hashes
     from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
-    private = ec.generate_private_key(ec.SECP256R1())
+    private = private_key or ec.generate_private_key(ec.SECP256R1())
     numbers = private.public_key().public_numbers()
     jwk = {
         "kty": "EC", "crv": "P-256",
@@ -78,6 +78,7 @@ def make_installation_proof(gid, uid, device_id, installation_id):
 class AntiTwinSecurityTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         bot.db.execute("DELETE FROM installation_key_nonces")
+        bot.db.execute("DELETE FROM channel_installation_key_accounts")
         bot.db.execute("DELETE FROM installation_key_registry")
         bot.db.execute("DELETE FROM anti_twin_passkey_challenges")
         bot.db.execute("DELETE FROM anti_twin_passkeys")
@@ -181,17 +182,22 @@ class AntiTwinSecurityTests(unittest.IsolatedAsyncioTestCase):
         )
         bot.db.commit()
 
-    async def _web_join(self, gid, uid, device_id, installation_id, step_up_token=None, device_metadata=None):
+    async def _web_join(self, gid, uid, device_id, installation_id, step_up_token=None,
+                        device_metadata=None, installation_private_key=None):
         payload = {
             "giveaway_id": gid,
             "device_id": device_id,
             "installation_id": installation_id,
             "device_metadata": device_metadata or {},
-            "installation_proof": make_installation_proof(gid, uid, device_id, installation_id),
+            "installation_proof": make_installation_proof(
+                gid, uid, device_id, installation_id, private_key=installation_private_key
+            ),
         }
         if step_up_token:
             payload["step_up_token"] = step_up_token
-        return await bot.web_join(FakeJoinRequest(uid, payload))
+        with patch.object(bot, "resolve_channel_scope",
+                          new=AsyncMock(return_value=("@test_channel", "Test channel"))):
+            return await bot.web_join(FakeJoinRequest(uid, payload))
 
     async def test_web_join_records_participant_and_blocks_second_account_on_same_device(self):
         gid = 876541
@@ -216,7 +222,7 @@ class AntiTwinSecurityTests(unittest.IsolatedAsyncioTestCase):
                 "SELECT COUNT(*) AS n FROM anti_twin_account_links WHERE giveaway_id=?", (gid,)
             ).fetchone()["n"], 2)
 
-    async def test_web_join_blocks_all_accounts_from_same_ip(self):
+    async def test_shared_ip_alone_does_not_block_different_devices(self):
         gid = 876543
         await self._create_active_giveaway(gid)
         phone_metadata = {
@@ -239,7 +245,7 @@ class AntiTwinSecurityTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(first.status, 200)
 
-            # Same IP: reject the second account.
+            # Общий IP сам по себе не доказывает, что это один человек.
             second = await self._web_join(
                 gid, 700012,
                 "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
@@ -247,12 +253,6 @@ class AntiTwinSecurityTests(unittest.IsolatedAsyncioTestCase):
                 device_metadata=phone_metadata,
             )
             self.assertEqual(second.status, 200)
-            rows = bot.db.execute(
-                "SELECT user_id FROM participants WHERE giveaway_id=? ORDER BY user_id", (gid,)
-            ).fetchall()
-            self.assertEqual([int(row["user_id"]) for row in rows], [700011])
-
-            # Same IP with different device characteristics is also blocked.
             third = await self._web_join(
                 gid, 700013,
                 "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
@@ -263,11 +263,51 @@ class AntiTwinSecurityTests(unittest.IsolatedAsyncioTestCase):
             rows = bot.db.execute(
                 "SELECT user_id FROM participants WHERE giveaway_id=? ORDER BY user_id", (gid,)
             ).fetchall()
-            self.assertEqual([int(row["user_id"]) for row in rows], [700011])
-            self.assertGreaterEqual(bot.db.execute(
-                "SELECT COUNT(*) AS n FROM anti_twin_account_links WHERE giveaway_id=? AND identifier_type='ip_match'",
-                (gid,)
-            ).fetchone()["n"], 2)
+            self.assertEqual([int(row["user_id"]) for row in rows], [700011, 700012, 700013])
+
+
+    async def test_device_is_reserved_across_all_giveaways_in_same_channel(self):
+        first_gid, second_gid = 876550, 876551
+        device_id = "12121212-1212-4121-8121-121212121212"
+        installation_id = "34343434-3434-4343-8343-343434343434"
+        await self._create_active_giveaway(first_gid)
+        await self._create_active_giveaway(second_gid)
+
+        with patch.object(bot, "CHECK_SUBSCRIPTION", False), patch.object(bot, "log_giveaway_event"):
+            first = await self._web_join(first_gid, 700051, device_id, installation_id)
+            self.assertEqual(first.status, 200)
+            second = await self._web_join(second_gid, 700052, device_id, installation_id)
+            self.assertEqual(second.status, 200)
+            self.assertEqual(
+                bot.db.execute("SELECT COUNT(*) AS n FROM participants WHERE giveaway_id=?",
+                               (second_gid,)).fetchone()["n"], 0
+            )
+
+    async def test_installation_key_cannot_be_reused_by_another_account_in_same_channel(self):
+        gid = 876552
+        await self._create_active_giveaway(gid)
+        from cryptography.hazmat.primitives.asymmetric import ec
+        shared_key = ec.generate_private_key(ec.SECP256R1())
+
+        with patch.object(bot, "CHECK_SUBSCRIPTION", False), patch.object(bot, "log_giveaway_event"):
+            first = await self._web_join(
+                gid, 700061,
+                "abababab-abab-4bab-8bab-abababababab",
+                "cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd",
+                installation_private_key=shared_key,
+            )
+            self.assertEqual(first.status, 200)
+            second = await self._web_join(
+                gid, 700062,
+                "efefefef-efef-4fef-8fef-efefefefefef",
+                "01010101-0101-4101-8101-010101010101",
+                installation_private_key=shared_key,
+            )
+            self.assertEqual(second.status, 400)
+            self.assertEqual(
+                bot.db.execute("SELECT COUNT(*) AS n FROM participants WHERE giveaway_id=?",
+                               (gid,)).fetchone()["n"], 1
+            )
 
     async def test_stepup_retry_requires_fresh_installation_proof_nonce(self):
         gid = 876542
