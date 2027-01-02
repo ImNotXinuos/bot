@@ -1892,10 +1892,7 @@ def claim_device_for_join(gid: int, user_id: int, device_id: str | None,
                 (scope, digest, kind, user_id)
             ).fetchone()
             if previous:
-                other_user = int(previous["user_id"])
-                record_anti_twin_link(user_id, other_user, gid, kind)
-                record_anti_twin_link(other_user, user_id, gid, kind)
-                return other_user
+                return {"user_id": int(previous["user_id"]), "match_type": kind}
 
         if key_fingerprint:
             previous_key = db.execute(
@@ -1905,10 +1902,7 @@ def claim_device_for_join(gid: int, user_id: int, device_id: str | None,
                 (scope, key_fingerprint, user_id)
             ).fetchone()
             if previous_key:
-                other_user = int(previous_key["user_id"])
-                record_anti_twin_link(user_id, other_user, gid, "installation_key")
-                record_anti_twin_link(other_user, user_id, gid, "installation_key")
-                return other_user
+                return {"user_id": int(previous_key["user_id"]), "match_type": "installation_key"}
             stamp = now_ts()
             db.execute(
                 """INSERT INTO channel_installation_key_accounts
@@ -1932,7 +1926,7 @@ def claim_device_for_join(gid: int, user_id: int, device_id: str | None,
     if existing_user_hashes and (
         not current_device_hash or current_device_hash not in existing_user_hashes
     ):
-        return user_id
+        return {"user_id": user_id, "match_type": "device_changed"}
 
     # Один UUID — один Telegram-аккаунт в пределах конкретного конкурса.
     if device_id:
@@ -1942,10 +1936,7 @@ def claim_device_for_join(gid: int, user_id: int, device_id: str | None,
             (gid, current_device_hash, user_id)
         ).fetchone()
         if conflict:
-            other_user = int(conflict["user_id"])
-            record_anti_twin_link(user_id, other_user, gid, "device_uuid")
-            record_anti_twin_link(other_user, user_id, gid, "device_uuid")
-            return other_user
+            return {"user_id": int(conflict["user_id"]), "match_type": "device_uuid"}
 
         legacy = db.execute(
             "SELECT user_id FROM participants WHERE giveaway_id=? AND device_id=? AND user_id!=? "
@@ -1953,10 +1944,7 @@ def claim_device_for_join(gid: int, user_id: int, device_id: str | None,
             (gid, device_id, user_id, gid, device_id, user_id)
         ).fetchone()
         if legacy:
-            other_user = int(legacy["user_id"])
-            record_anti_twin_link(user_id, other_user, gid, "device_uuid")
-            record_anti_twin_link(other_user, user_id, gid, "device_uuid")
-            return other_user
+            return {"user_id": int(legacy["user_id"]), "match_type": "device_uuid"}
 
     # IP — только резервный способ, когда браузер не смог получить UUID.
     # Наличие UUID всегда отключает IP-сопоставление: общий Wi-Fi/VPN/NAT
@@ -1970,10 +1958,7 @@ def claim_device_for_join(gid: int, user_id: int, device_id: str | None,
             (gid, ip_hash, user_id)
         ).fetchone()
         if ip_conflict:
-            other_user = int(ip_conflict["user_id"])
-            record_anti_twin_link(user_id, other_user, gid, "ip_match")
-            record_anti_twin_link(other_user, user_id, gid, "ip_match")
-            return other_user
+            return {"user_id": int(ip_conflict["user_id"]), "match_type": "ip_match"}
         ip_device_hashes = (ip_hash, _anti_twin_identifier_hash("ip-only-claim"))
 
     stamp = now_ts()
@@ -3098,19 +3083,20 @@ async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address:
                 if db.execute("SELECT 1 FROM participants WHERE giveaway_id=? AND user_id=?", (gid, user.id)).fetchone():
                     db.rollback()
                     return await send_func("✅ <b>Вы уже участвуете в этом розыгрыше!</b>", participant_keyboard(ga))
-                conflict_user = claim_device_for_join(gid, user.id, device_id, installation_id, ip_address, device_metadata,
-                                                       channel_id=ga["channel_id"], key_fingerprint=key_fingerprint)
-                if conflict_user:
+                conflict = claim_device_for_join(gid, user.id, device_id, installation_id, ip_address, device_metadata,
+                                                   channel_id=ga["channel_id"], key_fingerprint=key_fingerprint)
+                if conflict:
+                    linked_user = int(conflict["user_id"])
+                    match_type = str(conflict["match_type"])
                     db.rollback()
-                    for kind, value in (("device_uuid", device_id), ("installation_id", installation_id)):
-                        if value:
-                            record_anti_twin_link(user.id, int(conflict_user), gid, kind)
-                            record_anti_twin_link(int(conflict_user), user.id, gid, kind)
+                    if linked_user != user.id:
+                        record_anti_twin_link(user.id, linked_user, gid, match_type)
+                        record_anti_twin_link(linked_user, user.id, gid, match_type)
                     db.commit()
-                    log.warning("Повторная регистрация с устройства: user=%s conflict=%s giveaway=%s", user.id, conflict_user, gid)
+                    log.warning("Повторная регистрация: user=%s conflict=%s type=%s giveaway=%s", user.id, linked_user, match_type, gid)
                     log_giveaway_event(gid, "anti_twin_blocked", json.dumps({
-                        "attempted_user_id": user.id, "linked_user_id": conflict_user,
-                        "identifier_types": [name for name, value in (("device_uuid", device_id), ("installation_id", installation_id)) if value]
+                        "attempted_user_id": user.id, "linked_user_id": linked_user,
+                        "match_type": match_type
                     }, ensure_ascii=False))
                     return await send_func(
                         "❌ <b>Это устройство или Telegram-аккаунт уже привязаны к другому участию в этом конкурсе.</b>",
@@ -3140,19 +3126,20 @@ async def process_join_user(bot: Bot, gid: int, user, raw_send_func, ip_address:
         if db.execute("SELECT 1 FROM participants WHERE giveaway_id=? AND user_id=?", (gid, user.id)).fetchone():
             db.rollback()
             return await send_func("✅ <b>Вы уже участвуете в этом розыгрыше!</b>\n\nЖелаем удачи!", back_kb)
-        conflict_user = claim_device_for_join(gid, user.id, device_id, installation_id, ip_address, device_metadata,
-                                                       channel_id=ga["channel_id"], key_fingerprint=key_fingerprint)
-        if conflict_user:
+        conflict = claim_device_for_join(gid, user.id, device_id, installation_id, ip_address, device_metadata,
+                                           channel_id=ga["channel_id"], key_fingerprint=key_fingerprint)
+        if conflict:
+            linked_user = int(conflict["user_id"])
+            match_type = str(conflict["match_type"])
             db.rollback()
-            for kind, value in (("device_uuid", device_id), ("installation_id", installation_id)):
-                if value:
-                    record_anti_twin_link(user.id, int(conflict_user), gid, kind)
-                    record_anti_twin_link(int(conflict_user), user.id, gid, kind)
+            if linked_user != user.id:
+                record_anti_twin_link(user.id, linked_user, gid, match_type)
+                record_anti_twin_link(linked_user, user.id, gid, match_type)
             db.commit()
-            log.warning("Повторная регистрация с устройства: user=%s conflict=%s giveaway=%s", user.id, conflict_user, gid)
+            log.warning("Повторная регистрация: user=%s conflict=%s type=%s giveaway=%s", user.id, linked_user, match_type, gid)
             log_giveaway_event(gid, "anti_twin_blocked", json.dumps({
-                "attempted_user_id": user.id, "linked_user_id": conflict_user,
-                "identifier_types": [name for name, value in (("device_uuid", device_id), ("installation_id", installation_id)) if value]
+                "attempted_user_id": user.id, "linked_user_id": linked_user,
+                "match_type": match_type
             }, ensure_ascii=False))
             return await send_func(
                         "❌ <b>Это устройство или Telegram-аккаунт уже привязаны к другому участию в этом конкурсе.</b>",
