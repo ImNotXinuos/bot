@@ -1791,27 +1791,6 @@ def verify_installation_proof(gid: int, user_id: int, device_id: str | None,
         try:
             db.execute("DELETE FROM installation_key_nonces WHERE expires_at<?",(now_ts(),))
             db.execute("INSERT INTO installation_key_nonces(nonce_hash,expires_at) VALUES(?,?)",(nh,now_ts()+600))
-            ga = get_ga(gid)
-            channel_id = str(ga["channel_id"] or "") if ga else ""
-            if channel_id:
-                reused = db.execute(
-                    """SELECT user_id FROM channel_installation_key_accounts
-                       WHERE channel_id=? AND key_fingerprint=? AND user_id<>?
-                       ORDER BY first_seen ASC LIMIT 1""",
-                    (channel_id, fp, user_id)
-                ).fetchone()
-                if reused:
-                    db.commit()
-                    return False, "installation_key_reused"
-                stamp = now_ts()
-                db.execute(
-                    """INSERT INTO channel_installation_key_accounts
-                       (channel_id,key_fingerprint,user_id,first_seen,last_seen)
-                       VALUES(?,?,?,?,?)
-                       ON CONFLICT(channel_id,key_fingerprint,user_id)
-                       DO UPDATE SET last_seen=excluded.last_seen""",
-                    (channel_id, fp, user_id, stamp, stamp)
-                )
             if installation_id:
                 ih=_anti_twin_identifier_hash(installation_id); stamp=now_ts()
                 db.execute("INSERT OR IGNORE INTO installation_key_registry(installation_hash,key_fingerprint,first_seen,last_seen,last_user_id) VALUES(?,?,?,?,?)",(ih,fp,stamp,stamp,user_id))
@@ -1930,6 +1909,15 @@ def claim_device_for_join(gid: int, user_id: int, device_id: str | None,
                 record_anti_twin_link(user_id, other_user, gid, "installation_key")
                 record_anti_twin_link(other_user, user_id, gid, "installation_key")
                 return other_user
+            stamp = now_ts()
+            db.execute(
+                """INSERT INTO channel_installation_key_accounts
+                   (channel_id,key_fingerprint,user_id,first_seen,last_seen)
+                   VALUES(?,?,?,?,?)
+                   ON CONFLICT(channel_id,key_fingerprint,user_id)
+                   DO UPDATE SET last_seen=excluded.last_seen""",
+                (scope, key_fingerprint, user_id, stamp, stamp)
+            )
 
     existing_user_hashes = {
         row["identifier_hash"] for row in db.execute(
